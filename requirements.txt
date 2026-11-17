@@ -8,6 +8,8 @@ pydantic
 fastapi
 uvicorn[standard]
 python-multipart
+# AES-GCM of the sealed (enc:v1) secrets of an export; without it the Automator only masks them or asks Core Hub
+cryptography
 cairosvg
 PyQt6; sys_platform == 'darwin'
 PyQt6-WebEngine; sys_platform == 'darwin'

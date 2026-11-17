@@ -25,7 +25,8 @@ from typing import Any
 REDACTED = "***"
 
 # A key holding any of these (case and separators ignored) is a credential: its whole value is hidden.
-_SENSITIVE_PARTS = ("password", "passphrase", "secret", "token", "apikey", "privatekey", "authorization")
+_SENSITIVE_PARTS = ("password", "passphrase", "secret", "token", "apikey", "privatekey", "authorization",
+                    "storagekey")
 
 
 def _is_sensitive(key: Any) -> bool:
@@ -42,9 +43,13 @@ def _holds_credential(value: Any) -> bool:
 # or a header whose name is a credential ({"name": "Authorization", "valueTemplate": "Bearer ..."}).
 _PAIR_VALUE_KEYS = ("value", "valueTemplate")
 
+# A secret and the field path it is sealed for, as the seal request of Core Hub carries it ({"field": ..., "value": ...}).
+_SEALED_FIELD_KEYS = frozenset({"field", "value"})
+
 
 def _is_secret_pair(value: dict) -> bool:
-    return str(value.get("type", "")).lower() == "apikey" or _is_sensitive(value.get("name", ""))
+    return (str(value.get("type", "")).lower() == "apikey" or _is_sensitive(value.get("name", ""))
+            or set(value) == _SEALED_FIELD_KEYS)
 
 
 def redact(value: Any) -> Any:

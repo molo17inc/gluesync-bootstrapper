@@ -209,7 +209,7 @@
                   <legend>Export options</legend>
                   <label
                     class="checkbox-label"
-                    title="Secrets are encrypted with AES256 using your database storage key which is saved within your 'bootstrap-core-hub.json' under the key gluesync-storage-key"
+                    title="Secrets are sealed (enc:v1, AES-256-GCM) with the Core Hub storage key, the storageKey of its bootstrap-core-hub.json: they open only on a Core Hub with the same storage key. Core Hub shows them to a SUPER_ADMIN only. Core Hub 2.3.2 or later seals them itself; an older one needs the storage key here or on the Automator (GLUESYNC_STORAGE_KEY), or they are masked."
                   >
                     <input
                       type="checkbox"
@@ -219,10 +219,28 @@
                     Include secrets
                   </label>
                   <span class="hint-text"
-                    >Secrets are encrypted with AES256 using your database
-                    storage key which is saved within your
-                    "bootstrap-core-hub.json" under the key
-                    gluesync-storage-key</span
+                    >Secrets are sealed (enc:v1) with the Core Hub storage key
+                    (storageKey in its "bootstrap-core-hub.json"): the export
+                    opens only on a Core Hub with the same storage key. When
+                    they cannot be sealed they are masked, and the export says
+                    why.</span
+                  >
+                  <label id="export-storage-key-label" hidden>
+                    Core Hub storage key (optional)
+                    <input
+                      type="password"
+                      id="export-storage-key"
+                      autocomplete="off"
+                      aria-describedby="export-storage-key-hint"
+                    />
+                  </label>
+                  <span class="hint-text" id="export-storage-key-hint" hidden
+                    >Only needed when Core Hub cannot seal the secrets for you:
+                    a Core Hub older than 2.3.2. Never needed otherwise. Core
+                    Hub shows the secrets to a SUPER_ADMIN only: signed in as
+                    another user they are masked, with or without a key. It is
+                    the storageKey of the Core Hub's "bootstrap-core-hub.json";
+                    it is sent with this export only and never stored.</span
                   >
                 </fieldset>
                 <fieldset class="fieldset">
@@ -448,6 +466,26 @@
                     entities, schedules and UDFs
                     <input type="file" id="import-all-file" accept=".zip" />
                   </label>
+                  <label>
+                    Core Hub storage key of the exporting installation
+                    (optional)
+                    <input
+                      type="password"
+                      id="import-storage-key"
+                      autocomplete="off"
+                      aria-describedby="import-storage-key-hint"
+                    />
+                  </label>
+                  <span class="hint-text" id="import-storage-key-hint"
+                    >Opens the sealed secrets of a backup exported with
+                    "Include secrets": the storageKey of the
+                    "bootstrap-core-hub.json" of the Core Hub that made it. Needed
+                    to open them here: the key configured on the Automator is
+                    used only by the headless importer, never by this page. Not
+                    needed when this Core Hub made it and is 2.3.2 or later
+                    (signed in as a SUPER_ADMIN). Sent with each request only,
+                    never stored.</span
+                  >
                   <div class="button-group">
                     <button
                       type="button"

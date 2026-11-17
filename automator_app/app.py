@@ -53,10 +53,11 @@ import create_user_defined_functions
 import import_options
 import agent_overrides
 import import_plan
+import import_secrets
 import function_collection
 from . import entity_plan_runtime
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Response
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -480,8 +481,18 @@ class AiSettingsExportRequest(BaseModel):
     current_password: Optional[str] = None
 
 
-class FullBackupRequest(BaseModel):
+class ExportRequest(BaseModel):
+    """The options of an export, in the body: the storage key never travels in a URL, which proxies and logs keep."""
+
     include_secrets: bool = False
+    # Kept in memory for this export only and never shown, not even in a repr.
+    storage_key: Optional[str] = Field(None, repr=False, description=(
+        "The Core Hub storage key, to seal the secrets when Core Hub cannot (older than 2.3.2); it comes before the "
+        "key configured on the Automator. Not needed otherwise. A user who is not a SUPER_ADMIN is not shown the "
+        "secrets: no key helps, the export says how many are masked."))
+
+
+class FullBackupRequest(ExportRequest):
     ai_settings_passphrase: Optional[str] = None
     ai_settings_current_password: Optional[str] = None
 
@@ -617,14 +628,17 @@ def _is_masked(value: Any) -> bool:
 
 
 def _has_masked_password(value: Any) -> bool:
-    """Recursively detect any password or custom credential secret set to a masked value: a ``password`` field
-    anywhere (asterisks only, see ``_is_masked``), hostCredentials / customHostCredentials included, and any secret of
-    the custom host credentials holding ``*******`` or Core Hub's ``<hidden>`` placeholder."""
+    """Recursively detect any password or other secret set to a masked value: a ``password`` field anywhere
+    (asterisks only, see ``_is_masked``), any secret of an agent entry by Core Hub's rule (TLS passwords, connection
+    string, the secrets of the custom credentials and of the specific configuration: ``*******`` or ``<hidden>``),
+    and any value of the custom host credentials holding one of those placeholders."""
     if isinstance(value, dict):
         if _is_masked(value.get("password")):
             return True
         # Any secret of the custom host credentials, which Core Hub names by key (apiKey, ...Secret, ...)
         if corehub.has_masked_custom_secret(value.get("customHostCredentials")):
+            return True
+        if import_secrets.not_exported_fields(value):
             return True
         return any(_has_masked_password(v) for v in value.values())
     if isinstance(value, (list, tuple, set)):
@@ -635,6 +649,12 @@ def _has_masked_password(value: Any) -> bool:
 NO_PIPELINES_IMPORTED = "No pipelines were imported from the archive."
 MASKED_PASSWORDS = ("Config contains masked passwords or secrets (*******). "
                     "Please replace them with the real values before importing.")
+
+
+def _masked_detail(agents_list: list, sealed: Optional[import_secrets.SealedImport]) -> str:
+    """The refusal of a backup whose secrets are masked: which ones, of which agent, and what to do."""
+    details = import_secrets.not_exported_message(agents_list, sealed)
+    return f"{MASKED_PASSWORDS} {details[:1].upper()}{details[1:]}" if details else MASKED_PASSWORDS
 
 
 _NOT_LOGGED_IN_RESPONSE: Dict[str, Any] = {"description": LOGIN_REQUIRED}
@@ -726,15 +746,53 @@ async def _read_nonempty_upload(file: UploadFile) -> bytes:
     return contents
 
 
-def _attachment(payload: bytes, media_type: str, filename: str) -> StreamingResponse:
-    """Stream payload as a file download named filename."""
+def _attachment(payload: bytes, media_type: str, filename: str,
+                headers: Optional[Dict[str, str]] = None) -> StreamingResponse:
+    """Stream payload as a file download named filename (with ``headers``, such as the export warnings)."""
     return StreamingResponse(
         io.BytesIO(payload),
         media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
+            **(headers or {}),
         },
     )
+
+
+# What an export could not do with its secrets (masked instead of sealed, sealed with the public default key), for
+# the page to show next to the download: a JSON list of strings, never a secret. The archive lists them too.
+EXPORT_WARNINGS_HEADER = "X-Gluesync-Export-Warnings"
+
+
+def _export_warnings_header(warnings: list[str]) -> Dict[str, str]:
+    return {EXPORT_WARNINGS_HEADER: json.dumps(warnings)} if warnings else {}
+
+
+@contextlib.contextmanager
+def _storage_key_hidden(storage_key: Optional[str]):
+    """Hide a storage key given with a request from every log record while the request uses it."""
+    owner = object()
+    import_plan.SECRETS.add(owner, [storage_key] if storage_key else [])
+    try:
+        yield
+    finally:
+        import_plan.SECRETS.discard(owner)
+
+
+# The names a storage key could be given under in a query string, where it is never taken from.
+_STORAGE_KEY_PARAMS = ("storage_key", "storageKey")
+
+
+def _no_storage_key_in_url(request: Request) -> None:
+    """Refuse a storage key in the query string (proxies and access logs keep URLs): it goes in a POST body."""
+    if any(name in request.query_params for name in _STORAGE_KEY_PARAMS):
+        raise HTTPException(status_code=400, detail=(
+            "The storage key is never taken from a URL, which proxies and logs keep: send it in the body of a POST "
+            "(storage_key with the export routes, storageKey with the import routes)."))
+
+
+# The routes that take a storage key (in the body) refuse one in the URL.
+_STORAGE_KEY_NOT_IN_URL = [Depends(_no_storage_key_in_url)]
 
 
 def _is_macos_metadata(member: str) -> bool:
@@ -784,11 +842,15 @@ def _summarize_restore(results: Dict[str, Any]) -> str:
             parts.append(f"{domain}: pending (requires manual pipeline import)")
         else:
             parts.append(f"{domain}: {status}")
+        warning = result.get("warning") if isinstance(result, dict) else None
+        if warning and warning not in parts[-1]:
+            parts[-1] += f" ({warning})"
     return "; ".join(parts)
 
 
 def _export_full_backup_with_options(request: FullBackupRequest):
-    """Like GET /api/export/full-backup, with the passphrase that seals the AI settings secrets."""
+    """Like GET /api/export/full-backup, with the passphrase that seals the AI settings secrets and the storage key
+    that seals the others when Core Hub cannot (see ExportRequest)."""
     _require_login()
     if request.include_secrets and request.ai_settings_passphrase:
         try:
@@ -797,27 +859,33 @@ def _export_full_backup_with_options(request: FullBackupRequest):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    warnings: list[str] = []
     try:
-        zip_data = corehub.export_full_corehub_backup(
-            token=state.token,
-            base_url=state.base_url,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            include_secrets=request.include_secrets,
-            chronos_token=state.chronos_token,
-            ai_settings_passphrase=request.ai_settings_passphrase,
-            ai_settings_current_password=request.ai_settings_current_password,
-        )
+        with _storage_key_hidden(request.storage_key):
+            zip_data = corehub.export_full_corehub_backup(
+                token=state.token,
+                base_url=state.base_url,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                include_secrets=request.include_secrets,
+                chronos_token=state.chronos_token,
+                ai_settings_passphrase=request.ai_settings_passphrase,
+                ai_settings_current_password=request.ai_settings_current_password,
+                storage_key=request.storage_key,
+                warnings=warnings,
+            )
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to export full CoreHub backup")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    return _full_backup_attachment(zip_data, warnings, ZIP_MEDIA_TYPE)
+
+
+def _full_backup_attachment(zip_data: bytes, warnings: list[str], media_type: str) -> StreamingResponse:
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
-    return StreamingResponse(
-        io.BytesIO(zip_data),
-        media_type=ZIP_MEDIA_TYPE,
-        headers={"Content-Disposition": f'attachment; filename="corehub_full_backup_{timestamp}.zip"'},
-    )
+    return _attachment(zip_data, media_type, f"corehub_full_backup_{timestamp}.zip",
+                       _export_warnings_header(warnings))
+
 
 def _export_ai_settings(request: AiSettingsExportRequest):
     """Download the AI settings bundle of the connected Core Hub (2.3.0.1+)."""
@@ -879,7 +947,8 @@ async def _import_ai_settings(
 def _register_ai_settings_routes(app: FastAPI) -> None:
     """The AI settings backup routes, and the full backup with the passphrase that seals their secrets."""
     app.add_api_route(
-        "/api/export/full-backup", _export_full_backup_with_options, methods=["POST"], responses=_ERROR_RESPONSES
+        "/api/export/full-backup", _export_full_backup_with_options, methods=["POST"], responses=_ERROR_RESPONSES,
+        dependencies=_STORAGE_KEY_NOT_IN_URL,
     )
     app.add_api_route("/api/export/ai-settings", _export_ai_settings, methods=["POST"], responses=_ERROR_RESPONSES)
     app.add_api_route("/api/import/ai-settings", _import_ai_settings, methods=["POST"], responses=_ERROR_RESPONSES)
@@ -1593,19 +1662,25 @@ def _register_bulk_routes(app: FastAPI) -> None:
         return _bulk_export_template(request)
 
 
-def _export_pipeline(pipeline_id: str, include_secrets: bool = False):
+def _export_pipeline(pipeline_id: str, include_secrets: bool = False, storage_key: Optional[str] = None):
+    """The entities export of a pipeline; ``storage_key`` (from a POST body only) seals its secrets when Core Hub
+    cannot. The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
+    warnings: list[str] = []
     try:
-        payload, media_type, filename = corehub.export_pipeline_entities_package(
-            token=state.token,
-            base_url=state.base_url,
-            pipeline_id=pipeline_id,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            include_secrets=include_secrets,
-            chronos_token=state.chronos_token,
-        )
+        with _storage_key_hidden(storage_key):
+            payload, media_type, filename = corehub.export_pipeline_entities_package(
+                token=state.token,
+                base_url=state.base_url,
+                pipeline_id=pipeline_id,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                include_secrets=include_secrets,
+                chronos_token=state.chronos_token,
+                storage_key=storage_key,
+                warnings=warnings,
+            )
     except PipelineInMaintenanceError as exc:
         logger.info("Pipeline %s skipped from backup: %s", pipeline_id, exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1613,7 +1688,7 @@ def _export_pipeline(pipeline_id: str, include_secrets: bool = False):
         logger.exception("Failed to export pipeline %s", pipeline_id)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return _attachment(payload, media_type, filename)
+    return _attachment(payload, media_type, filename, _export_warnings_header(warnings))
 
 
 def _pipeline_backup_name(pipeline_id: str) -> str:
@@ -1633,19 +1708,26 @@ def _pipeline_backup_name(pipeline_id: str) -> str:
     return safe_name
 
 
-def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False):
+def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False,
+                                 storage_key: Optional[str] = None):
+    """The full backup of a pipeline; ``storage_key`` (from a POST body only) seals its secrets when Core Hub
+    cannot. The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
+    warnings: list[str] = []
     try:
-        zip_data = corehub.export_pipeline_full_backup(
-            token=state.token,
-            base_url=state.base_url,
-            pipeline_id=pipeline_id,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            include_secrets=include_secrets,
-            chronos_token=state.chronos_token,
-        )
+        with _storage_key_hidden(storage_key):
+            zip_data = corehub.export_pipeline_full_backup(
+                token=state.token,
+                base_url=state.base_url,
+                pipeline_id=pipeline_id,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                include_secrets=include_secrets,
+                chronos_token=state.chronos_token,
+                storage_key=storage_key,
+                warnings=warnings,
+            )
     except PipelineInMaintenanceError as exc:
         logger.info("Pipeline %s skipped from full backup: %s", pipeline_id, exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1659,7 +1741,7 @@ def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False
 
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
     filename = f"backup_{safe_name}_{pipeline_id}_{timestamp}.zip"
-    return _attachment(zip_data, APPLICATION_ZIP, filename)
+    return _attachment(zip_data, APPLICATION_ZIP, filename, _export_warnings_header(warnings))
 
 
 def _check_duplicate_request(request: DuplicatePipelineRequest) -> None:
@@ -1804,7 +1886,8 @@ def _get_pipeline_agents(pipeline_id: str) -> PipelineAgentsResponse:
 def _register_pipeline_routes(app: FastAPI) -> None:
     """The single pipeline export, duplicate, Core Hub overview and pipeline agents routes."""
 
-    @app.get("/api/export/pipeline/{pipeline_id}", responses=_PIPELINE_EXPORT_RESPONSES)
+    @app.get("/api/export/pipeline/{pipeline_id}", responses=_PIPELINE_EXPORT_RESPONSES,
+             dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_pipeline(pipeline_id: str, include_secrets: bool = False):
         """Export entity metadata for a single pipeline.
 
@@ -1820,10 +1903,25 @@ def _register_pipeline_routes(app: FastAPI) -> None:
         """
         return _export_pipeline(pipeline_id, include_secrets)
 
-    @app.get("/api/export/pipeline/{pipeline_id}/full", responses=_PIPELINE_EXPORT_RESPONSES)
+    @app.post("/api/export/pipeline/{pipeline_id}", responses=_PIPELINE_EXPORT_RESPONSES,
+              dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_pipeline_with_options(pipeline_id: str, request: ExportRequest):
+        """Like GET /api/export/pipeline/{pipeline_id}, with the storage key (in the body, never in the URL) that
+        seals the secrets when Core Hub cannot."""
+        return _export_pipeline(pipeline_id, request.include_secrets, request.storage_key)
+
+    @app.get("/api/export/pipeline/{pipeline_id}/full", responses=_PIPELINE_EXPORT_RESPONSES,
+             dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False):
         """Export a full backup (YAML + agents-config + UDFs + function collection) for a single pipeline."""
         return _export_pipeline_full_backup(pipeline_id, include_secrets)
+
+    @app.post("/api/export/pipeline/{pipeline_id}/full", responses=_PIPELINE_EXPORT_RESPONSES,
+              dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_pipeline_full_backup_with_options(pipeline_id: str, request: ExportRequest):
+        """Like GET /api/export/pipeline/{pipeline_id}/full, with the storage key (in the body, never in the URL)
+        that seals the secrets when Core Hub cannot."""
+        return _export_pipeline_full_backup(pipeline_id, request.include_secrets, request.storage_key)
 
     @app.post(
         "/api/duplicate/pipeline/{pipeline_id}",
@@ -1885,6 +1983,8 @@ class _ArchiveImport:
     plan_env: Any = field(default=None, repr=False)
     # Things to do after a successful import, never failures (a restored connection that needs a sign-in)
     warnings: list[str] = field(default_factory=list)
+    # The sealed (enc:v1) secrets of the backup: opened with the storage key, passed on to Core Hub, or not opened.
+    sealed: Optional[import_secrets.SealedImport] = field(default=None, repr=False)
 
 
 @dataclass
@@ -2161,8 +2261,10 @@ def _restore_from_archive(
     restored_message: str,
     failure_message: str,
     errors: list[str],
+    warnings: Optional[list[str]] = None,
 ) -> None:
-    """Restore one global configuration found in a backup ZIP; a failure is logged, never raised."""
+    """Restore one global configuration found in a backup ZIP; a failure is logged, never raised. A ``warning`` of
+    the result (a sealed password that was not restored) goes to ``warnings``."""
     try:
         config = find()
         if config:
@@ -2171,14 +2273,19 @@ def _restore_from_archive(
                 logger.info(restored_message)
             elif result.get("status") == "failed":
                 errors.append(f"{label}: {result.get('error')}")
+            if result.get("warning") and warnings is not None:
+                warnings.append(f"{label}: {result['warning']}")
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(failure_message, exc)
 
 
 def _restore_archive_globals(contents: bytes, errors: list[str],
-                             plan: Optional[import_plan.ImportPlan] = None) -> None:
+                             plan: Optional[import_plan.ImportPlan] = None,
+                             sealed: Optional[import_secrets.SealedImport] = None,
+                             warnings: Optional[list[str]] = None) -> None:
     """Restore the global notifications, users and OIDC configuration of a backup ZIP (each unless the plan's
-    ``globals`` turns it off)."""
+    ``globals`` turns it off). ``sealed``: the sealed secrets of the import (the SMTP password, the OIDC client
+    secret)."""
     plan = plan or import_plan.ImportPlan()
     # Restore global notification settings (SMTP) if present in the backup.
     if plan.global_enabled("notifications"):
@@ -2190,11 +2297,13 @@ def _restore_archive_globals(contents: bytes, errors: list[str],
                 use_ssl=state.use_ssl,
                 skip_verify=state.skip_verify,
                 notification_cfg=notification_cfg,
+                sealed=sealed,
             ),
             "global notifications",
             "Restored global notification settings during import-all",
             "Failed to restore global notifications during import-all: %s",
             errors,
+            warnings,
         )
     if not plan.global_enabled("users"):
         return
@@ -2222,11 +2331,13 @@ def _restore_archive_globals(contents: bytes, errors: list[str],
             use_ssl=state.use_ssl,
             skip_verify=state.skip_verify,
             oidc_data=oidc_cfg,
+            sealed=sealed,
         ),
         "oidc",
         "Restored OIDC config during import-all",
         "Failed to restore OIDC during import-all: %s",
         errors,
+        warnings,
     )
 
 
@@ -2446,14 +2557,9 @@ def _send_agent_credentials(agent_cfg: dict, agent_id: Any, new_pipeline_id: Any
         logger.info(
             f"Sending credentials for agent {agent_id} after certificate upload"
         )
-        corehub.fetch_core_hub(
-            f"/pipelines/{new_pipeline_id}/agents/{agent_id}/config/credentials",
-            method="PUT",
-            token=state.token,
-            body={
-                "hostCredentials": host_creds or {},
-                "customHostCredentials": custom_host_creds or {},
-            },
+        corehub.put_agent_credentials(
+            state.token, new_pipeline_id, agent_id, host_creds or {}, custom_host_creds or {},
+            f"{agent_cfg.get('agentType')} agent {agent_cfg.get('agentTag')} (id {agent_id})",
         )
         logger.info(
             f"Successfully sent credentials for agent {agent_id}"
@@ -3103,14 +3209,15 @@ def _import_base_name(meta: Any, embedded_name: Optional[str], old_pipeline_id: 
 
 
 def _reject_masked_agents(job: _ArchiveImport, name: str, agents_for_pipeline: list) -> bool:
-    """Record an error and return True when an agent of the pipeline still has a masked password."""
-    masked = [str(a.get("agentTag") or a.get("agentId") or "?") for a in agents_for_pipeline
-              if isinstance(a, dict) and _has_masked_password(a)]
+    """Record an error and return True when an agent of the pipeline still has a masked password or other secret
+    (one the backup left out, or a sealed one nothing could open): the error names each field and what to do."""
+    masked = [a for a in agents_for_pipeline if isinstance(a, dict) and _has_masked_password(a)]
     if not masked:
         return False
-    job.errors.append(f"{name}: not imported: the password of agent(s) {', '.join(masked)} is masked (*******) "
-                      "in the backup; give it (Customize step, agent_passwords, passwordRef or "
-                      "GS_IMPORT_AGENT_PASSWORD_<TAG>) - no pipeline was created")
+    details = import_secrets.not_exported_message(masked, job.sealed) or (
+        f"the password of agent(s) {', '.join(str(a.get('agentTag') or a.get('agentId') or '?') for a in masked)} "
+        f"is masked (*******) in the backup. To import, {import_secrets.HOW_TO_GIVE}.")
+    job.errors.append(f"{name}: not imported (no pipeline was created): {details}")
     return True
 
 
@@ -3276,6 +3383,20 @@ def _bind_missing_resume_agents(job: _ArchiveImport, name: str, agents_for_pipel
     return True
 
 
+def _keeps_stored_specific_configuration(job: _ArchiveImport, name: str, label: str, agent_id: Any,
+                                         backup_agent: dict) -> bool:
+    """True (and a note) when the backup's specific configuration of an agent already on the pipeline holds a
+    secret the backup does not have: it is not sent again, as its credentials are not, and Core Hub keeps the
+    configuration it stores (the PUT replaces it whole, so a secret left out would be lost)."""
+    masked = import_secrets.not_exported_fields({"specificConfiguration": backup_agent.get("specificConfiguration")})
+    if not masked:
+        return False
+    named = job.sealed.described(backup_agent, masked) if job.sealed is not None else masked
+    job.notes.append(f"{name}: specific configuration of {label} (id {agent_id}) not sent again: "
+                     f"{', '.join(named)} not exported in the backup; Core Hub keeps the configuration it has")
+    return True
+
+
 def _resume_specific_configuration(job: _ArchiveImport, name: str, agents_for_pipeline: list, existing_agents: list,
                                    pipeline_id: str) -> None:
     """Send the backup's specificConfiguration of each agent again (the route the import already uses)."""
@@ -3292,13 +3413,11 @@ def _resume_specific_configuration(job: _ArchiveImport, name: str, agents_for_pi
             job.errors.append(f"{name}: pipeline {pipeline_id} has no agent matching the backup's {label}; "
                               "its specific configuration was not sent")
             continue
+        if _keeps_stored_specific_configuration(job, name, label, agent_id, backup_agent):
+            continue
         try:
-            corehub.fetch_core_hub(
-                f"/pipelines/{pipeline_id}/agents/{agent_id}/config/specific",
-                method="PUT",
-                token=state.token,
-                body={"configuration": specific_conf},
-            )
+            corehub.put_agent_specific_config(state.token, pipeline_id, agent_id, specific_conf,
+                                              f"{label} (id {agent_id})")
             job.notes.append(f"{name}: specific configuration of {label} (id {agent_id}) sent again")
         except Exception as exc:  # pylint: disable=broad-except
             logger.exception("Resume: specific configuration of agent %s on pipeline %s refused", agent_id, pipeline_id)
@@ -3708,15 +3827,17 @@ def _run_archive_import(contents: bytes, agent_overrides_text: Optional[str] = N
                         resume_source_pipeline_id: Optional[str] = None,
                         plan: Optional[import_plan.ImportPlan] = None,
                         agent_passwords: Optional[Dict[str, Dict[str, str]]] = None,
-                        plan_env: Any = None) -> _ArchiveImport:
+                        plan_env: Any = None, storage_key: Optional[str] = None) -> _ArchiveImport:
     """Run an Export All ZIP import and return its job (the Automator route and the CLI share it).
 
     ``plan`` (a custom import, this run only; None or empty: Import All), ``agent_passwords`` ({backup pipeline
     id: {agentTag|agentId: password}}, kept in memory) and ``plan_env`` (where passwordRef "env:NAME" is read).
-    One import at a time: 409 while another runs."""
+    ``storage_key``: the Core Hub storage key given for this import, the only key that opens the sealed secrets of
+    the backup (see import_secrets.py: the key configured on the Automator opens them only when the headless importer
+    gives it here); kept in memory only. One import at a time: 409 while another runs."""
     with _exclusive_import(), _backup_zip_scope(contents):
         return _run_archive_import_locked(contents, agent_overrides_text, resume_pipeline_id,
-                                          resume_source_pipeline_id, plan, agent_passwords, plan_env)
+                                          resume_source_pipeline_id, plan, agent_passwords, plan_env, storage_key)
 
 
 def _env_secret_values(plan: Optional[import_plan.ImportPlan], plan_env: Any,
@@ -3756,17 +3877,48 @@ def _run_archive_import_locked(contents: bytes, agent_overrides_text: Optional[s
                                resume_pipeline_id: Optional[str], resume_source_pipeline_id: Optional[str],
                                plan: Optional[import_plan.ImportPlan],
                                agent_passwords: Optional[Dict[str, Dict[str, str]]],
-                               plan_env: Any) -> _ArchiveImport:
+                               plan_env: Any, storage_key: Optional[str] = None) -> _ArchiveImport:
     plan = plan or import_plan.ImportPlan()
     agent_passwords = {str(k): dict(v) for k, v in (agent_passwords or {}).items()}
     owner = object()
     import_plan.SECRETS.add(owner, list(import_plan.secret_values(agent_passwords))
                             + _env_secret_values(plan, plan_env, agent_overrides_text))
+    # The storage key and every secret it opens are hidden from the logs until the import ends.
+    sealed = _sealed_import(storage_key, registry=import_plan.SECRETS)
     try:
         return _run_archive_import_body(contents, agent_overrides_text, resume_pipeline_id,
-                                        resume_source_pipeline_id, plan, agent_passwords, plan_env)
+                                        resume_source_pipeline_id, plan, agent_passwords, plan_env, sealed)
     finally:
         import_plan.SECRETS.discard(owner)
+        import_plan.SECRETS.discard(sealed)
+
+
+def _sealed_import(storage_key: Optional[str] = None, registry: Any = None) -> import_secrets.SealedImport:
+    """How one job treats the sealed secrets of a backup: opened with the storage key given for the job
+    (``storage_key``; never the one configured on the Automator), else passed to a Core Hub that opens them (asked
+    with this session), else not exported."""
+    return import_secrets.SealedImport(state.token, storage_key=storage_key, fetch=corehub.fetch_core_hub,
+                                       registry=registry)
+
+
+@contextlib.contextmanager
+def _hidden_sealed_import(storage_key: Optional[str] = None):
+    """The sealed secrets of one request (an analysis, a validation): its storage key and every secret it opens are
+    hidden from the logs until the request ends, and kept nowhere else."""
+    sealed = _sealed_import(storage_key, registry=import_plan.SECRETS)
+    try:
+        yield sealed
+    finally:
+        import_plan.SECRETS.discard(sealed)
+
+
+def _open_sealed_secrets(job: _ArchiveImport) -> None:
+    """Settle the sealed secrets of the backup's agents before anything reads them (overrides, masked checks)."""
+    job.sealed.open_agents(job.agents_list)
+    summary = job.sealed.summary()
+    if summary:
+        job.notes.append(summary)
+    _merge_warnings(job, job.sealed.warnings)
 
 
 def _arg_or_env(value: Optional[str], env_name: str) -> Optional[str]:
@@ -3784,7 +3936,7 @@ def _check_plan_or_400(job: _ArchiveImport, contents: bytes) -> None:
 def _run_archive_import_body(contents: bytes, agent_overrides_text: Optional[str],
                              resume_pipeline_id: Optional[str], resume_source_pipeline_id: Optional[str],
                              plan: import_plan.ImportPlan, agent_passwords: Dict[str, Dict[str, str]],
-                             plan_env: Any) -> _ArchiveImport:
+                             plan_env: Any, sealed: Optional[import_secrets.SealedImport] = None) -> _ArchiveImport:
     resume_pipeline_id = _arg_or_env(resume_pipeline_id, "GS_IMPORT_RESUME_PIPELINE_ID")
     resume_source_pipeline_id = _arg_or_env(resume_source_pipeline_id, "GS_IMPORT_RESUME_FROM_PIPELINE")
     udf_root = _extract_import_udf_sources(contents)
@@ -3807,12 +3959,15 @@ def _run_archive_import_body(contents: bytes, agent_overrides_text: Optional[str
         plan=plan,
         agent_passwords=agent_passwords,
         plan_env=os.environ if plan_env is None else plan_env,
+        sealed=sealed or _sealed_import(),
     )
+    # Sealed secrets first: opened, left for Core Hub, or masked so the overrides / passwords below may give them.
+    _open_sealed_secrets(job)
     # Before any credentials are sent (and before the globals, so a bad mapping changes nothing).
     _apply_agent_overrides(job, agents_list, agent_overrides_text)
     if not custom and _has_masked_password(agents_list):
         # Import All: every password must be in the backup (or in GS_IMPORT_AGENT_OVERRIDES / _PASSWORD_<TAG>)
-        raise HTTPException(status_code=400, detail=MASKED_PASSWORDS)
+        raise HTTPException(status_code=400, detail=_masked_detail(agents_list, job.sealed))
     if not plan.empty or agent_passwords:
         _check_plan_or_400(job, contents)
     for line in job.notes:
@@ -3820,7 +3975,7 @@ def _run_archive_import_body(contents: bytes, agent_overrides_text: Optional[str
 
     if not resume_pipeline_id:
         # A resume touches one existing pipeline only: users, OIDC, notifications and access are left alone.
-        _restore_archive_globals(contents, job.errors, plan)
+        _restore_archive_globals(contents, job.errors, plan, sealed=job.sealed, warnings=job.warnings)
 
     try:
         _import_archive_pipelines(job)
@@ -3838,13 +3993,14 @@ def _run_archive_import_body(contents: bytes, agent_overrides_text: Optional[str
 def _import_archive(contents: bytes, agent_overrides_text: Optional[str] = None,
                     resume_pipeline_id: Optional[str] = None,
                     plan: Optional[import_plan.ImportPlan] = None,
-                    agent_passwords: Optional[Dict[str, Dict[str, str]]] = None) -> ApiMessage:
+                    agent_passwords: Optional[Dict[str, Dict[str, str]]] = None,
+                    storage_key: Optional[str] = None) -> ApiMessage:
     """Recreate the pipelines, agents, entities, UDFs and global configs of an Export All ZIP.
 
     ``success`` is False when a pipeline is only partially imported (entities failed or not created), or when
     nothing was imported and something went wrong."""
     job = _run_archive_import(contents, agent_overrides_text, resume_pipeline_id, plan=plan,
-                              agent_passwords=agent_passwords)
+                              agent_passwords=agent_passwords, storage_key=storage_key)
     status = import_status(job)
     report = _report_lines(job)
     logger.debug("Import report, full details: %s", "; ".join(job.errors + _credentials_pending_lines(job)))
@@ -3884,6 +4040,7 @@ async def import_all(
     plan: Optional[str] = Form(None),
     upload_id: Optional[str] = Form(None, alias="uploadId"),
     agent_passwords: Optional[str] = Form(None),
+    storage_key: Optional[str] = Form(None, alias="storageKey"),
 ) -> ApiMessage:
     """Validate a full backup ZIP (pipelines + agents-config).
 
@@ -3898,6 +4055,11 @@ async def import_all(
     analysed by /api/import/analyze, instead of ``file``; deleted after the import) and ``agent_passwords``
     (JSON ``{backup pipeline id: {agentTag or agentId: password}}``, kept in memory only). Without them it is
     the Import All of before. One import at a time (409).
+
+    ``storageKey``: the storage key of the Core Hub that made the backup, to open its sealed (enc:v1) secrets. It is
+    the only key the web UI and the API open them with: the one configured on the Automator (GLUESYNC_STORAGE_KEY,
+    bootstrap-core-hub.json) is used only by the headless importer (automator_app.import_backup). Kept in memory
+    only.
     """
 
     _require_session()
@@ -3916,7 +4078,8 @@ async def import_all(
         # in a worker thread: the event loop keeps serving (a concurrent import gets its 409 at once)
         result = await run_in_threadpool(functools.partial(
             _import_archive, contents, agent_overrides_text=agent_overrides,
-            resume_pipeline_id=resume_pipeline_id, plan=loaded_plan, agent_passwords=passwords))
+            resume_pipeline_id=resume_pipeline_id, plan=loaded_plan, agent_passwords=passwords,
+            storage_key=storage_key))
     except HTTPException as exc:
         # busy (409) or a plan refused before any write (400): the analysed backup stays for another try
         if upload_id and exc.status_code not in (400, 409):
@@ -4035,14 +4198,24 @@ def _validate_archive_pipelines(contents: bytes, reserved_names: set[str], logs:
             _validate_pipeline_yaml(name, stem_no_ext, yaml_text, yaml_path, reserved_names, logs, errors)
 
 
-def _validate_archive(contents: bytes) -> ApiMessage:
-    """Dry-run the import of an Export All ZIP and report what it would do."""
+def _validate_archive(contents: bytes, storage_key: Optional[str] = None) -> ApiMessage:
+    """Dry-run the import of an Export All ZIP and report what it would do. Its sealed secrets are settled as the
+    import settles them (``storage_key``: a key given for this request): one nothing opens is a masked one."""
+    with _hidden_sealed_import(storage_key) as sealed:
+        return _validate_archive_body(contents, sealed)
+
+
+def _validate_archive_body(contents: bytes, sealed: import_secrets.SealedImport) -> ApiMessage:
     logs: list[str] = []
     errors: list[str] = []
 
     # Locate and parse agents-config.yaml
     agents_text = _read_agents_config_text(contents, "validate-all", logs)
-    _, agents_list = _parse_agents_config(agents_text, "validate-all")
+    agents_config, agents_list = _parse_agents_config(agents_text, "validate-all", allow_masked=True)
+    sealed.open_agents(agents_list)
+    if _has_masked_password(agents_config):
+        raise HTTPException(status_code=400, detail=_masked_detail(agents_list, sealed))
+    logs.extend(line for line in [sealed.summary(), *sealed.warnings] if line)
 
     logs.append(f"agents-config.yaml defines {len(agents_list)} agent configuration(s).")
 
@@ -4071,32 +4244,38 @@ def _validate_archive(contents: bytes) -> ApiMessage:
 
 
 async def validate_all(
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    storage_key: Optional[str] = Form(None, alias="storageKey"),
 ) -> ApiMessage:
     """Dry-run validation for an Export All ZIP archive.
 
     This endpoint parses the archive, checks that agents-config.yaml is
-    present and well formed, verifies that no masked passwords are
-    present, and ensures that each per-pipeline YAML can be read and has
-    at least one schema pair defined. It does **not** create pipelines,
-    bind agents or create entities.
+    present and well formed, verifies that no masked passwords or other
+    secrets are present (a sealed one counts as masked unless the storage
+    key given as ``storageKey``, or Core Hub, opens it), and
+    ensures that each per-pipeline YAML can be read and has at least one
+    schema pair defined. It does **not** create pipelines, bind agents or
+    create entities.
     """
 
     _require_session()
 
     contents = await _read_nonempty_upload(file)
-    return _validate_archive(contents)
+    return _validate_archive(contents, storage_key)
 
 
 async def import_full_backup(
     file: UploadFile = File(...),
     ai_settings_passphrase: Optional[str] = Form(None),
+    storage_key: Optional[str] = Form(None, alias="storageKey"),
 ) -> ApiMessage:
     """Restore a complete CoreHub backup (pipelines + global configs + schedules).
 
     Accepts the ZIP produced by /api/export/full-backup and restores each
     domain independently: global configs, SMTP, webhooks, thresholds,
     schedules, and pipelines (agents + entities + UDFs).
+    ``storageKey``: the storage key of the Core Hub that made the backup, to
+    open its sealed SMTP password (see import_all); kept in memory only.
     """
 
     _require_session()
@@ -4104,15 +4283,17 @@ async def import_full_backup(
     contents = await _read_nonempty_upload(file)
 
     try:
-        results = corehub.import_full_corehub_backup(
-            token=state.token,
-            base_url=state.base_url,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            zip_bytes=contents,
-            chronos_token=state.chronos_token,
-            ai_settings_passphrase=ai_settings_passphrase,
-        )
+        with _storage_key_hidden(storage_key):
+            results = corehub.import_full_corehub_backup(
+                token=state.token,
+                base_url=state.base_url,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                zip_bytes=contents,
+                chronos_token=state.chronos_token,
+                ai_settings_passphrase=ai_settings_passphrase,
+                storage_key=storage_key,
+            )
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to import full CoreHub backup")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -4151,30 +4332,39 @@ async def import_users(file: UploadFile = File(...)) -> ApiMessage:
     return ApiMessage(message=f"Users import {status}")
 
 
-async def import_oidc(file: UploadFile = File(...)) -> ApiMessage:
-    """Restore OIDC configuration from a YAML backup."""
+async def import_oidc(
+    file: UploadFile = File(...),
+    storage_key: Optional[str] = Form(None, alias="storageKey"),
+) -> ApiMessage:
+    """Restore OIDC configuration from a YAML backup.
+
+    ``storageKey``: the storage key of the Core Hub that made the backup, to
+    open its sealed client secret (see import_all); kept in memory only.
+    """
     _require_session()
 
     contents = await _read_nonempty_upload(file)
     oidc_data = _parse_uploaded_yaml(contents)
 
     try:
-        result = corehub.import_oidc_config(
-            token=state.token,
-            base_url=state.base_url,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            oidc_data=oidc_data,
-        )
+        # A sealed client secret opens with the key given with this request only, hidden from the logs meanwhile.
+        with _hidden_sealed_import(storage_key) as sealed:
+            result = corehub.import_oidc_config(
+                token=state.token,
+                base_url=state.base_url,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                oidc_data=oidc_data,
+                sealed=sealed,
+            )
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to import OIDC config")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    summary_parts: list[str] = []
-    for key, res in result.items():
-        status = res.get("status", "unknown")
-        summary_parts.append(f"{key}: {status}")
-    return ApiMessage(message="OIDC import completed. " + "; ".join(summary_parts))
+    summary_parts = [f"{key}: {res.get('status', 'unknown')}" for key, res in result.items() if isinstance(res, dict)]
+    warning = result.get("warning")
+    return ApiMessage(message="OIDC import completed. " + "; ".join(summary_parts),
+                      warnings=[warning] if warning else None)
 
 
 # -- customizable import: stored uploads, analysis, preview ---------------------------------------------------
@@ -4283,9 +4473,11 @@ def delete_import_upload(upload_id: Optional[str]) -> None:
         shutil.rmtree(_import_sessions_root() / upload_id, ignore_errors=True)
 
 
-def _agent_summary(agent: Any, password: str) -> Dict[str, Any]:
+def _agent_summary(agent: Any, password: str, masked: Optional[list[str]] = None) -> Dict[str, Any]:
+    """What the Customize step shows of a backup agent: never a secret. ``masked``: its secrets other than the
+    password that the backup does not hold (field paths), which the import refuses until they are given."""
     creds = agent.get("hostCredentials") if isinstance(agent.get("hostCredentials"), dict) else {}
-    return {
+    summary = {
         "agentType": agent.get("agentType"),
         "agentTag": agent.get("agentTag"),
         "agentId": agent.get("agentId") or agent.get("id"),
@@ -4295,6 +4487,16 @@ def _agent_summary(agent: Any, password: str) -> Dict[str, Any]:
         "username": creds.get("username"),
         "password": password,
     }
+    if masked:
+        summary["maskedSecrets"] = masked
+    return summary
+
+
+def _masked_secrets(agent: Any, sealed: Optional[import_secrets.SealedImport]) -> list[str]:
+    """The secrets of a backup agent other than its password that the backup does not hold (sealed ones that do
+    not open marked so); the password has its own state."""
+    fields = [f for f in import_secrets.not_exported_fields(agent) if f != import_secrets.PASSWORD_FIELD]
+    return sealed.described(agent, fields) if sealed is not None and fields else fields
 
 
 def _agent_ref(agent: Any) -> tuple:
@@ -4317,13 +4519,34 @@ def _apply_preview_overrides(agents_list: list, errors: list[str]) -> set:
             and not _is_masked((a.get("hostCredentials") or {}).get("password"))}
 
 
-def _backup_password_state(agent: Any, overridden: Optional[set] = None) -> str:
-    if overridden and isinstance(agent, dict) and _agent_ref(agent) in overridden:
+_SEALED_PASSWORD_STATES = {
+    import_secrets.OPENED: "from backup (sealed, opened with the storage key)",
+    import_secrets.PASSED: "from backup (sealed, Core Hub opens it)",
+}
+
+
+def _masked_password_state(agent: dict, sealed: Optional[import_secrets.SealedImport]) -> str:
+    if sealed is not None and sealed.outcome(agent, import_secrets.PASSWORD_FIELD) == import_secrets.NOT_OPENED:
+        return f"missing (sealed in the backup, not opened: {sealed.why_not_opened()})"
+    return "missing (masked in the backup)"
+
+
+def _backup_password_state(agent: Any, overridden: Optional[set] = None,
+                           sealed: Optional[import_secrets.SealedImport] = None) -> str:
+    """Where the import takes an agent's password from; "missing ..." when it has none to send. ``sealed``: how the
+    sealed secrets of the backup were settled (opened, left for Core Hub, not opened)."""
+    if not isinstance(agent, dict):
+        return "missing"
+    if overridden and _agent_ref(agent) in overridden:
         return "from agent overrides"
-    creds = agent.get("hostCredentials") if isinstance(agent, dict) else None
-    if isinstance(creds, dict) and _is_masked(creds.get("password")):
-        return "missing (masked in the backup)"
-    return "from backup" if isinstance(creds, dict) and creds.get("password") else "missing"
+    creds = agent.get("hostCredentials")
+    password = creds.get("password") if isinstance(creds, dict) else None
+    if import_secrets.is_not_exported(password):
+        return _masked_password_state(agent, sealed)
+    if not password:
+        return "missing"
+    outcome = sealed.outcome(agent, import_secrets.PASSWORD_FIELD) if sealed is not None else None
+    return _SEALED_PASSWORD_STATES.get(outcome, "from backup")
 
 
 def _has_udf(cfg: Any) -> bool:
@@ -4344,16 +4567,21 @@ def _yaml_parts(config: Any) -> Dict[str, int]:
     return {"udfs": udfs, "schedules": schedules, "groups": len(groups) if isinstance(groups, (list, dict)) else 0}
 
 
-def _analyze_archive(contents: bytes, apply_overrides: bool = False) -> Dict[str, Any]:
+def _analyze_archive(contents: bytes, apply_overrides: bool = False,
+                     storage_key: Optional[str] = None) -> Dict[str, Any]:
     """What a backup holds, for the Customize step: pipelines, tables, agents (no password) and the draft plan.
-    ``apply_overrides`` (the dry run): report the passwords the agent overrides would give as given."""
-    with _backup_zip_scope(contents):
-        return _analyze_archive_body(contents, apply_overrides)
+    ``apply_overrides`` (the dry run): report the passwords the agent overrides would give as given.
+    Its sealed secrets are settled as the import settles them (``storage_key``: a key given for this request), so
+    the states it reports are the import's."""
+    with _backup_zip_scope(contents), _hidden_sealed_import(storage_key) as sealed:
+        return _analyze_archive_body(contents, apply_overrides, sealed)
 
 
-def _analyze_archive_body(contents: bytes, apply_overrides: bool = False) -> Dict[str, Any]:
+def _analyze_archive_body(contents: bytes, apply_overrides: bool,
+                          sealed: import_secrets.SealedImport) -> Dict[str, Any]:
     agents_text = _read_agents_config_text(contents, "analyze")
     agents_config, agents_list = _parse_agents_config(agents_text, "analyze", allow_masked=True)
+    sealed.open_agents(agents_list)
     override_errors: list[str] = []
     overridden = _apply_preview_overrides(agents_list, override_errors) if apply_overrides else set()
     job = _ArchiveImport(contents=contents, agents_list=agents_list,
@@ -4379,7 +4607,8 @@ def _analyze_archive_body(contents: bytes, apply_overrides: bool = False) -> Dic
             or _default_pipeline_name(old_id),
             "member": name,
             "entities": import_plan.entity_ids(config),
-            "agents": [_agent_summary(a, _backup_password_state(a, overridden)) for a in agents if isinstance(a, dict)],
+            "agents": [_agent_summary(a, _backup_password_state(a, overridden, sealed), _masked_secrets(a, sealed))
+                       for a in agents if isinstance(a, dict)],
             "parts": _yaml_parts(config),
         })
     present = {stem: _find_config_by_stem(contents, stem) is not None
@@ -4389,7 +4618,8 @@ def _analyze_archive_body(contents: bytes, apply_overrides: bool = False) -> Dic
                        "accessPolicies": present["data-access-policies"]}
     errors.extend(job.errors)
     errors.extend(override_errors)
-    return {"pipelines": index, "globals": globals_present, "errors": errors, "plan": import_plan.draft(index)}
+    return {"pipelines": index, "globals": globals_present, "errors": errors, "plan": import_plan.draft(index),
+            "sealedSecrets": sealed.summary(), "warnings": list(sealed.warnings)}
 
 
 def _existing_pipelines() -> list:
@@ -4532,6 +4762,11 @@ def _preview_agent(job: _ArchiveImport, agent: Dict[str, Any], pipeline_plan: An
     summary.update({field_: entry[field_] for field_ in ("host", "port", "database", "username") if field_ in entry})
     if state_.startswith("missing"):
         errors.append(f"pipelines.{old_id}: agent {agent.get('agentTag')}: password {state_}")
+    if agent.get("maskedSecrets"):
+        errors.append(f"pipelines.{old_id}: agent {agent.get('agentTag')}: not exported in the backup (masked): "
+                      f"{', '.join(agent['maskedSecrets'])}; the import refuses the pipeline until they are given "
+                      "(write them into agents-config.yaml, custom credentials also through the agent overrides; "
+                      f"a sealed one opens when you {import_secrets.HOW_TO_OPEN})")
     return summary
 
 
@@ -4560,10 +4795,13 @@ def _existing_pipelines_or_error(errors: list[str]) -> tuple:
 
 def _preview_import(contents: bytes, plan: import_plan.ImportPlan,
                     agent_passwords: Optional[Dict[str, Dict[str, str]]] = None,
-                    plan_env: Any = None, resume_pipeline_id: Optional[str] = None) -> Dict[str, Any]:
+                    plan_env: Any = None, resume_pipeline_id: Optional[str] = None,
+                    storage_key: Optional[str] = None) -> Dict[str, Any]:
     """What an import with this plan would do. Read-only: Core Hub is only read (GET /pipelines and
-    GET /pipelines/{id}/entities); nothing is created or changed. No password in the result."""
-    analysis = _analyze_archive(contents, apply_overrides=True)
+    GET /pipelines/{id}/entities, and for a backup with sealed secrets the empty seal request that asks whether it
+    opens them); nothing is created or changed. No password in the result. ``storage_key``: a key given for this
+    request, to open the sealed secrets as the import would."""
+    analysis = _analyze_archive(contents, apply_overrides=True, storage_key=storage_key)
     errors = list(analysis["errors"])
     job = _ArchiveImport(contents=contents, agents_list=[], meta_by_old_id={}, udf_root=None,
                          continue_on_credentials_failure=False, resume_pipeline_id=resume_pipeline_id,
@@ -4589,6 +4827,8 @@ def _preview_import(contents: bytes, plan: import_plan.ImportPlan,
         "pipelines": pipelines,
         "totals": {"pipelines": len(selected), "entities": sum(p.get("entityCount", 0) for p in selected)},
         "plan": plan.to_dict(),
+        "sealedSecrets": analysis.get("sealedSecrets"),
+        "warnings": analysis.get("warnings") or [],
     }
 
 
@@ -4693,11 +4933,13 @@ def _passwords_or_400(text: Optional[str]) -> Dict[str, Dict[str, str]]:
 
 
 class ImportPreviewRequest(BaseModel):
-    """The passwords travel in the body only, they are never stored."""
+    """The passwords (and the storage key) travel in the body only, they are never stored."""
 
     uploadId: str
     plan: Optional[Dict[str, Any]] = None
     agent_passwords: Optional[Dict[str, Dict[str, str]]] = None
+    # The storage key of the Core Hub that made the backup, to open its sealed secrets (see import_all).
+    storageKey: Optional[str] = Field(None, repr=False)
 
     def __repr__(self) -> str:  # never show the passwords
         return f"ImportPreviewRequest(uploadId={self.uploadId!r})"
@@ -4715,12 +4957,15 @@ class EntityPlanBody(BaseModel):
     table_names: Optional[list[str]] = Field(None, alias="tableNames")
 
 
-async def import_analyze(file: UploadFile = File(...)) -> Dict[str, Any]:
+async def import_analyze(file: UploadFile = File(...),
+                         storage_key: Optional[str] = Form(None, alias="storageKey")) -> Dict[str, Any]:
     """Analyse an Export All ZIP for a customizable import: keeps it (owner-only, one hour) under an uploadId
-    and returns its pipelines, tables, agents (no password) and the draft plan. Nothing is sent to Core Hub."""
+    and returns its pipelines, tables, agents (no password) and the draft plan. Nothing is written to Core Hub; a
+    backup with sealed secrets the storage key given as ``storageKey`` does not open asks it, with an empty seal
+    request, whether it opens them. The key is not kept with the upload: send it again to import."""
     _require_session()
     contents = await _read_capped_upload(file, import_upload_max_bytes())
-    analysis = await run_in_threadpool(_analyze_archive, contents)
+    analysis = await run_in_threadpool(_analyze_archive, contents, False, storage_key)
     analysis["uploadId"] = store_import_upload(contents)
     return analysis
 
@@ -4731,58 +4976,69 @@ async def import_preview(request: ImportPreviewRequest) -> Dict[str, Any]:
     plan = _load_plan_or_400(request.plan)
     passwords = {str(k): dict(v) for k, v in (request.agent_passwords or {}).items()}
     contents = load_import_upload(request.uploadId)
-    return await run_in_threadpool(_locked_preview, contents, plan, passwords)
+    return await run_in_threadpool(_locked_preview, contents, plan, passwords, request.storageKey)
 
 
 def _locked_preview(contents: bytes, plan: import_plan.ImportPlan,
-                    passwords: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
+                    passwords: Dict[str, Dict[str, str]], storage_key: Optional[str] = None) -> Dict[str, Any]:
     owner = object()
-    import_plan.SECRETS.add(owner, list(import_plan.secret_values(passwords)) + _env_secret_values(plan, None))
+    import_plan.SECRETS.add(owner, list(import_plan.secret_values(passwords)) + _env_secret_values(plan, None)
+                            + ([storage_key] if storage_key else []))
     try:
         with _exclusive_import(), _backup_zip_scope(contents):
-            return _preview_import(contents, plan, passwords)
+            return _preview_import(contents, plan, passwords, storage_key=storage_key)
     finally:
         import_plan.SECRETS.discard(owner)
 
 
 def _register_import_routes(app: FastAPI) -> None:
     """The Export All import and validation routes and the backup restore routes."""
-    app.add_api_route("/api/import/all", import_all, methods=["POST"], responses=_ARCHIVE_IMPORT_RESPONSES)
-    app.add_api_route("/api/import/analyze", import_analyze, methods=["POST"], responses=_ARCHIVE_IMPORT_RESPONSES)
-    app.add_api_route("/api/import/preview", import_preview, methods=["POST"], responses=_ARCHIVE_IMPORT_RESPONSES)
-    app.add_api_route("/api/import/validate-all", validate_all, methods=["POST"], responses=_ARCHIVE_IMPORT_RESPONSES)
-    app.add_api_route("/api/import/full-backup", import_full_backup, methods=["POST"], responses=_FILE_IMPORT_RESPONSES)
+    # The routes that take the storage key of the exporting Core Hub (in the body) refuse it in the URL.
+    keyed = {"methods": ["POST"], "dependencies": _STORAGE_KEY_NOT_IN_URL}
+    app.add_api_route("/api/import/all", import_all, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
+    app.add_api_route("/api/import/analyze", import_analyze, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
+    app.add_api_route("/api/import/preview", import_preview, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
+    app.add_api_route("/api/import/validate-all", validate_all, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
+    app.add_api_route("/api/import/full-backup", import_full_backup, responses=_FILE_IMPORT_RESPONSES, **keyed)
     app.add_api_route("/api/import/users", import_users, methods=["POST"], responses=_FILE_IMPORT_RESPONSES)
-    app.add_api_route("/api/import/oidc", import_oidc, methods=["POST"], responses=_FILE_IMPORT_RESPONSES)
+    app.add_api_route("/api/import/oidc", import_oidc, responses=_FILE_IMPORT_RESPONSES, **keyed)
 
 
-def _export_all_pipelines(include_secrets: bool = False):
+def _export_all_pipelines(include_secrets: bool = False, storage_key: Optional[str] = None):
+    """Export All; ``storage_key`` (from a POST body only) seals the secrets when Core Hub cannot. The warnings
+    about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
+    warnings: list[str] = []
     try:
-        zip_data = corehub.export_all_pipelines_yaml(
-            token=state.token,
-            base_url=state.base_url,
-            use_ssl=state.use_ssl,
-            skip_verify=state.skip_verify,
-            include_secrets=include_secrets,
-            chronos_token=state.chronos_token,
-        )
+        with _storage_key_hidden(storage_key):
+            zip_data = corehub.export_all_pipelines_yaml(
+                token=state.token,
+                base_url=state.base_url,
+                use_ssl=state.use_ssl,
+                skip_verify=state.skip_verify,
+                include_secrets=include_secrets,
+                chronos_token=state.chronos_token,
+                storage_key=storage_key,
+                warnings=warnings,
+            )
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to export all pipelines")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
     filename = f"pipeline_backups_{timestamp}.zip"
-    return _attachment(zip_data, APPLICATION_ZIP, filename)
+    return _attachment(zip_data, APPLICATION_ZIP, filename, _export_warnings_header(warnings))
 
 
-def _export_corehub_config(export: Callable[..., Any], failure_message: str, with_chronos_token: bool = False):
-    """Answer one global configuration of the Core Hub, read by export."""
+def _export_corehub_config(export: Callable[..., Any], failure_message: str, with_chronos_token: bool = False,
+                           **options: Any):
+    """Answer one global configuration of the Core Hub, read by export (``options`` are passed on to it)."""
     _require_session()
 
     try:
         extra = {"chronos_token": state.chronos_token} if with_chronos_token else {}
+        extra.update(options)
         config = export(
             token=state.token,
             base_url=state.base_url,
@@ -4797,9 +5053,22 @@ def _export_corehub_config(export: Callable[..., Any], failure_message: str, wit
     return JSONResponse(config)
 
 
+def _export_smtp(include_secrets: bool = False, storage_key: Optional[str] = None):
+    """The SMTP settings: the password masked, or sealed with include_secrets (``storage_key``, from a POST body
+    only, seals it when Core Hub cannot). The warnings about it travel in EXPORT_WARNINGS_HEADER."""
+    warnings: list[str] = []
+    with _storage_key_hidden(storage_key):
+        response = _export_corehub_config(corehub.export_smtp_settings, "Failed to export SMTP settings",
+                                          include_secrets=include_secrets, storage_key=storage_key,
+                                          warnings=warnings)
+    response.headers.update(_export_warnings_header(warnings))
+    return response
+
+
 def _export_full_backup(include_secrets: bool = False):
     _require_session()
 
+    warnings: list[str] = []
     try:
         zip_data = corehub.export_full_corehub_backup(
             token=state.token,
@@ -4808,32 +5077,43 @@ def _export_full_backup(include_secrets: bool = False):
             skip_verify=state.skip_verify,
             include_secrets=include_secrets,
             chronos_token=state.chronos_token,
+            warnings=warnings,
         )
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to export full CoreHub backup")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
-    filename = f"corehub_full_backup_{timestamp}.zip"
-    return _attachment(zip_data, APPLICATION_ZIP, filename)
+    return _full_backup_attachment(zip_data, warnings, APPLICATION_ZIP)
 
 
 def _register_export_routes(app: FastAPI) -> None:
     """The Export All, global configuration and full backup export routes."""
 
-    @app.get("/api/export/all-pipelines", responses=_COREHUB_CALL_RESPONSES)
+    @app.get("/api/export/all-pipelines", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_all_pipelines(include_secrets: bool = False):
         return _export_all_pipelines(include_secrets)
+
+    @app.post("/api/export/all-pipelines", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_all_pipelines_with_options(request: ExportRequest):
+        """Like GET /api/export/all-pipelines, with the storage key (in the body, never in the URL) that seals the
+        secrets when Core Hub cannot."""
+        return _export_all_pipelines(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/global-configs", responses=_COREHUB_CALL_RESPONSES)
     async def export_global_configs():
         """Export all global CoreHub configuration settings."""
         return _export_corehub_config(corehub.export_global_configs, "Failed to export global configs")
 
-    @app.get("/api/export/smtp", responses=_COREHUB_CALL_RESPONSES)
-    async def export_smtp():
-        """Export SMTP configuration from CoreHub."""
-        return _export_corehub_config(corehub.export_smtp_settings, "Failed to export SMTP settings")
+    @app.get("/api/export/smtp", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_smtp(include_secrets: bool = False):
+        """Export SMTP configuration from CoreHub; the password is masked, or sealed with include_secrets."""
+        return _export_smtp(include_secrets)
+
+    @app.post("/api/export/smtp", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_smtp_with_options(request: ExportRequest):
+        """Like GET /api/export/smtp, with the storage key (in the body, never in the URL) that seals the password
+        when Core Hub cannot."""
+        return _export_smtp(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/webhooks", responses=_COREHUB_CALL_RESPONSES)
     async def export_webhooks():
@@ -4860,7 +5140,7 @@ def _register_export_routes(app: FastAPI) -> None:
         """Export OIDC configuration from CoreHub."""
         return _export_corehub_config(corehub.export_oidc_config, "Failed to export OIDC config")
 
-    @app.get("/api/export/full-backup", responses=_COREHUB_CALL_RESPONSES)
+    @app.get("/api/export/full-backup", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_full_backup(include_secrets: bool = False):
         """Export a complete CoreHub backup including pipelines, global configs, SMTP, webhooks, thresholds, and schedules."""
         return _export_full_backup(include_secrets)

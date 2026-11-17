@@ -671,6 +671,10 @@ button:disabled {
   color: var(--success);
 }
 
+.message.warning {
+  color: var(--warn);
+}
+
 .log-card {
   grid-column: 1 / -1;
   display: flex;

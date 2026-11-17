@@ -101,6 +101,19 @@ class DebugLogTests(unittest.TestCase):
         self.assertIn('"includeSecrets": true', export_log)
         self.assertIn(REDACTED, export_log)
 
+    def test_the_seal_request_logs_the_field_paths_and_no_secret(self):
+        seal_log = self._debug_log_of(
+            "/metadata/secrets/seal",
+            {"values": [{"field": "specificConfiguration.connectionString", "value": "hunter2-admin"},
+                        {"field": "courier.endpoint.headers.0.valueTemplate", "value": "sk-live-123"}]},
+            {"values": [{"field": "specificConfiguration.connectionString", "value": "enc:v1:600000:a:b:c"}],
+             "defaultStorageKey": False},
+        )
+        for secret in SECRETS:
+            self.assertNotIn(secret, seal_log)
+        self.assertIn("specificConfiguration.connectionString", seal_log)
+        self.assertIn(REDACTED, seal_log)
+
 
 if __name__ == "__main__":
     unittest.main()

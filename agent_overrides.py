@@ -40,7 +40,9 @@ JSON of ``GS_IMPORT_AGENT_OVERRIDES``, then what the caller passes (the Automato
 Passwords are never read from the mapping (a ``password`` key is refused): an agent's password comes from the
 environment variable ``GS_IMPORT_AGENT_PASSWORD_<TAG>`` (tag upper-cased, anything not A-Z/0-9 turned into
 ``_``: ``mssql-ct`` -> ``GS_IMPORT_AGENT_PASSWORD_MSSQL_CT``), or from the variable an entry names under
-``passwordEnv``. Nothing here ever logs or returns a password.
+``passwordEnv``. Nothing here ever logs or returns a password. A variable that holds a secret of the Automator
+itself (the CoreHub storage key) is never an agent password: naming it is refused, so that nobody signed in to the
+Automator can send it to a host of their choice.
 """
 
 import json
@@ -48,9 +50,13 @@ import os
 import re
 from typing import Any, Dict, List, Mapping, Optional
 
+from utils.storage_key import STORAGE_KEY_ENV
+
 ENV_INLINE = "GS_IMPORT_AGENT_OVERRIDES"
 ENV_FILE = "GS_IMPORT_AGENT_OVERRIDES_FILE"
 PASSWORD_ENV_PREFIX = "GS_IMPORT_AGENT_PASSWORD_"
+# The variables of the Automator's own secrets, never read as an agent password (compared ignoring case).
+NOT_A_PASSWORD_ENV = (STORAGE_KEY_ENV,)
 
 # override field -> hostCredentials key of agents-config.yaml
 FIELDS = {"host": "host", "port": "port", "database": "databaseName", "databaseName": "databaseName",
@@ -85,6 +91,13 @@ def _default_password_var(agent: Dict[str, Any], entry: Dict[str, Any]) -> Optio
         return str(entry["passwordEnv"])
     tag = agent.get("agentTag")
     return password_env_name(tag) if tag is not None and str(tag).strip() else None
+
+
+def refuse_reserved_env(name: Any, where: str) -> None:
+    """AgentOverrideError when ``name`` is the variable of one of the Automator's own secrets (see the module)."""
+    if str(name).strip().upper() in NOT_A_PASSWORD_ENV:
+        raise AgentOverrideError(f"{where} names {str(name).strip()}, which holds the Core Hub storage key, never an "
+                                 "agent password: name the variable that holds the agent's password")
 
 
 def _agent_label(agent: Dict[str, Any]) -> str:
@@ -137,6 +150,8 @@ def _parsed_entry(key: Any, entry: Any, origin: str) -> Dict[str, Any]:
         raise AgentOverrideError(f"{origin}: the override of {key!r} must be an object")
     for field in entry:
         _check_entry_field(key, field, origin)
+    if entry.get("passwordEnv"):
+        refuse_reserved_env(entry["passwordEnv"], f"{origin}: passwordEnv of {key!r}")
     if "port" in entry:
         try:
             entry = {**entry, "port": int(entry["port"])}
