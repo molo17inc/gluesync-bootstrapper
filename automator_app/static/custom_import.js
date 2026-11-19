@@ -270,11 +270,11 @@ export function initCustomImport({ fileInput, root, setMessage, log, storageKeyI
       const pwdCaption = el('span', { className: 'custom-import-password-caption' },
         badge ? badge.cloneNode(true) : null,
         ` Password (${agent.password}; leave empty to keep)`);
+      // Secrets other than the password the backup does not hold: the analysis says what the import does with
+      // them (Core Hub keeps the value it has stored for each, or the import refuses the pipeline, and why).
       const masked = agent.maskedSecrets?.length
-        ? el('p', { className: 'message warning' }, `Not in the backup: ${agent.maskedSecrets.join(', ')}. `
-          + 'The import refuses this pipeline until they are written into agents-config.yaml; a sealed one opens '
-          + 'with the storage key the backup was sealed with (typed for its export, else that of the Core Hub that '
-          + 'exported it).')
+        ? el('p', { className: agent.maskedSecretsRefused === false ? 'message warning' : 'message error' },
+          `Not in the backup: ${agent.maskedSecrets.join(', ')}. ${agent.maskedSecretsNote || ''}`)
         : null;
       return el('div', { className: 'custom-import-agent', dataset: { agent: ref } },
         el('div', { className: 'custom-import-agent-title' },

@@ -125,7 +125,8 @@ def _fake_sealed(field):
 
 class FakeHub:
     """The CoreHub routes an export reads, and the seal route as a CoreHub of ``seal`` kind answers it:
-    ``seals`` (2.3.2+, SUPER_ADMIN), ``forbidden`` (403), ``missing`` (404), ``html`` (an older one's UI page),
+    ``seals`` (one with the metadata export, SUPER_ADMIN), ``forbidden`` (403), ``missing`` (404), ``html`` (an
+    older one's UI page),
     ``broken`` (seals nothing: the probe answers, the seal call fails with 500), ``unreachable`` (every seal request,
     the probe too, fails with 502). ``fails_from`` (with ``seals``): the
     seal call with values, counted from 1, from which every one fails (500): a failure in the middle of an export.
@@ -201,8 +202,8 @@ _SEALED_VALUE = re.compile(r"enc:v1:[A-Za-z0-9+/=:]+")
 
 
 class SaltingHub(FakeHub):
-    """A CoreHub 2.3.2+ whose seal route answers values of the real shape: sealed with the salt the request names
-    (``salt``), else with a new one it draws for the call."""
+    """A CoreHub with the metadata export whose seal route answers values of the real shape: sealed with the salt the
+    request names (``salt``), else with a new one it draws for the call."""
 
     def __init__(self):
         super().__init__()
@@ -549,6 +550,9 @@ class LocalSealTests(_ExportCase):
         writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY,
                                                          fetch=FakeHub(seal="missing"))
         self.assertEqual(export_secrets.LOCAL, writer.mode)
+        self.assertEqual([], writer.warnings, "nothing sealed yet: nothing to say about the key")
+        batch = writer.batch()
+        batch.resolve({"password": batch.take("hostCredentials.password", "clear")})
         self.assertEqual([export_secrets.GIVEN_KEY_NOTE], writer.warnings)
         self.assertIn("open only with exactly that key", export_secrets.GIVEN_KEY_NOTE)
         self.assertNotIn(STORAGE_KEY, export_secrets.GIVEN_KEY_NOTE)
@@ -622,7 +626,9 @@ class NothingSealsTests(_ExportCase):
                 self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
                 self.assertEqual(MASKED, self.smtp_password_of(texts))
                 warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
-                self.assertIn("Gluesync 2.3.2 or later", warnings)
+                self.assertIn("this Core Hub cannot seal secrets (it has no metadata export)", warnings)
+                self.assertIn("export from a Core Hub that can seal secrets (one with the metadata export)", warnings)
+                self.assertNotIn("2.3.2", warnings, "no release is named: which one ships the seal is not decided")
                 self.assertIn(export_secrets.NO_KEY_GIVEN, warnings)
                 self.assertIn("Core Hub storage key\" field of the Export card", warnings)
 
@@ -751,6 +757,53 @@ NO_SECRET_WEBHOOKS = [
      "customHeaders": {"X-Empty": ""}},
     {"id": "w4", "name": "bare", "webhookUrl": "https://hooks.example/bare"},
 ]
+
+
+class NoteOnceSealedTests(_ExportCase):
+    """The note of a key given for the export, and the warning of the public default key, are said once a value is
+    sealed with that key: an export that sealed nothing (no secret, or none Core Hub showed) says nothing of it."""
+
+    def test_an_export_that_seals_nothing_says_nothing_about_the_key(self):
+        for key in (STORAGE_KEY, DEFAULT_STORAGE_KEY):
+            with self.subTest(key=key):
+                writer = export_secrets.secret_writer_for_export("tok", True, storage_key=key,
+                                                                 fetch=FakeHub(seal="missing"))
+                batch = writer.batch()
+                batch.resolve(export_secrets.write_smtp_password({"password": "<hidden>"}, batch))
+                self.assertEqual([export_secrets.withheld_warning(1)], writer.warnings)
+
+                batch = writer.batch()
+                batch.resolve(export_secrets.write_smtp_password({"password": "smtp-pass-12"}, batch))
+                said = [export_secrets.DEFAULT_KEY_WARNING] if key == DEFAULT_STORAGE_KEY else []
+                self.assertEqual(said + [export_secrets.GIVEN_KEY_NOTE, export_secrets.withheld_warning(1)],
+                                 writer.warnings)
+
+
+class ExactMaskExportTests(_ExportCase):
+    """Only ``<hidden>``, the export's own mask (exactly ``*******``) and Core Hub's Courier header mask stand for a
+    secret Core Hub did not show: any other run of asterisks is a value someone stored, sealed like any other (Core
+    Hub reads only the exact mask as one), never masked and counted as not shown."""
+
+    def test_a_stored_value_of_asterisks_is_sealed(self):
+        writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY,
+                                                         fetch=FakeHub(seal="missing"))
+        headers = [{"name": "X-Api-Key", "valueTemplate": HEADER_MASK}, {"name": "X-Other", "valueTemplate": "****"}]
+        entry = {"agentType": "SOURCE", "agentTag": "mssql", "agentId": "a",
+                 "hostCredentials": {"password": "****", "trustStorePassword": HEADER_MASK,
+                                     "certificatePassword": MASKED, "connectionString": "<hidden>"},
+                 "courier": {"collections": [{"endpoints": [{"headers": headers}]}]}}
+        batch = writer.batch()
+        agent = batch.resolve(export_secrets.write_agent_entry(entry, batch))
+
+        opener = Opener(STORAGE_KEY)
+        host = agent["hostCredentials"]
+        self.assertEqual("****", opener.open(host["password"], "hostCredentials.password"))
+        self.assertEqual(HEADER_MASK, opener.open(host["trustStorePassword"], "hostCredentials.trustStorePassword"))
+        self.assertEqual((MASKED, MASKED), (host["certificatePassword"], host["connectionString"]))
+        written = agent["courier"]["collections"][0]["endpoints"][0]["headers"]
+        self.assertEqual(HEADER_MASK, written[0]["valueTemplate"], "Core Hub's own header mask: not shown")
+        self.assertEqual("****", opener.open(written[1]["valueTemplate"], "courier.endpoint.headers.1.valueTemplate"))
+        self.assertEqual([export_secrets.GIVEN_KEY_NOTE, export_secrets.withheld_warning(3)], writer.warnings)
 
 
 class WebhookSecretsTests(_ExportCase):
@@ -1081,7 +1134,7 @@ class StorageKeyTests(unittest.TestCase):
 
     def test_whitespace_around_a_key_is_not_part_of_it(self):
         """A key pasted with a space or a line break around it is the key: sealed with the whitespace, the values
-        would open nowhere (Core Hub strips it as well, from 2.3.2)."""
+        would open nowhere (a Core Hub with the metadata export strips it as well)."""
         os.environ[storage_key.BOOTSTRAP_FILE_ENV] = self._bootstrap_file({"storageKey": "  from-file\n"})
         self.assertEqual("from-file", storage_key.configured_storage_key().value)
         os.environ[storage_key.STORAGE_KEY_ENV] = " from-env\t"

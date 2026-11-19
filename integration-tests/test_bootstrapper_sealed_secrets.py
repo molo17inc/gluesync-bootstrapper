@@ -158,10 +158,11 @@ class SchemeTests(unittest.TestCase):
         self.assertFalse(is_sealed("password"))
         self.assertFalse(is_sealed(None))
         self.assertTrue(is_masked(MASKED_SECRET))
-        self.assertTrue(is_masked("***"))
-        self.assertFalse(is_masked("**"))
-        self.assertFalse(is_masked("a***"))
-        self.assertFalse(is_masked(7))
+        self.assertEqual("*******", MASKED_SECRET, "the only mask an export ever wrote, as Core Hub's")
+        # Only the export's mask, exactly: any other run of asterisks is a value someone typed (Core Hub's isExportMask)
+        for typed in ("***", "****", "********", " ******* ", "*******\n", "**", "a***", "<hidden>", "", None, 7):
+            with self.subTest(value=typed):
+                self.assertFalse(is_masked(typed))
 
 
 def _entry():
@@ -261,3 +262,5 @@ class CryptoAvailabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+

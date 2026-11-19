@@ -139,6 +139,34 @@ class ExportRouteTests(_RouteCase):
                 self.assertEqual([WARNING], _warnings_of(response))
                 self.assertNotEchoed(response)
 
+    def test_the_post_routes_take_the_key_as_storageKey_too(self):
+        """The import routes take the key as storageKey: an export route sent it so seals with it, never drops it
+        (the request model ignores a field it does not know). Both names with the same key are one key."""
+        bodies = ({"include_secrets": True, "storageKey": KEY},
+                  {"include_secrets": True, "storage_key": KEY, "storageKey": f" {KEY}\n"})
+        for path in EXPORTS:
+            for body in bodies:
+                with self.subTest(path=path, names=sorted(body)):
+                    response, seen = self._call("POST", path, json=body)
+
+                    self.assertEqual(200, response.status_code, response.text)
+                    self.assertEqual(KEY, seen[0]["storage_key"])
+                    self.assertTrue(seen[0]["hidden"], "the key is hidden from the logs while the export runs")
+                    self.assertNotEchoed(response)
+
+    def test_two_different_keys_are_refused_before_anything_is_exported(self):
+        other = "another-storage-key"
+        for path in EXPORTS:
+            with self.subTest(path=path):
+                response, seen = self._call("POST", path, json={"include_secrets": True, "storage_key": KEY,
+                                                                "storageKey": other})
+                self.assertEqual(400, response.status_code, response.text)
+                self.assertIn("given twice, as storage_key and as storageKey", response.json()["detail"])
+                self.assertEqual([], seen)
+                self.assertNotEchoed(response)
+                self.assertNotEchoed(response, other)
+                self.assertFalse(_hidden_from_logs(KEY))
+
     def test_the_get_routes_take_no_key(self):
         for path in EXPORTS:
             with self.subTest(path=path):
@@ -207,7 +235,7 @@ class ExportRouteTests(_RouteCase):
 
 
 class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
-    """The export routes with the real exports, against a fake Core Hub that cannot seal (older than 2.3.2)."""
+    """The export routes with the real exports, against a fake Core Hub that cannot seal (no metadata export)."""
 
     @classmethod
     def setUpClass(cls):
@@ -351,7 +379,7 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
 
 class ImportRouteTests(_ArchiveCase):
     """The storage key the backup was sealed with on the import routes, against a fake Core Hub that cannot open
-    sealed secrets (older than 2.3.2): only the key opens them."""
+    sealed secrets (one without the metadata export): only the key opens them."""
 
     def setUp(self):
         super().setUp()

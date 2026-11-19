@@ -58,11 +58,16 @@ _SALT_BYTES = 16
 _IV_BYTES = 12
 _ASSOCIATED_DATA_PREFIX = "gluesync-metadata-export:v1:"
 
-# What an export writes in place of a secret it leaves out; the import reads any run of asterisks as "not exported".
+# What an export writes in place of a secret it leaves out, exactly these seven asterisks: CoreHub's metadata export
+# writes the same (AgentsConfigYaml.MASKED_SECRET), and it is the only mask any Automator release ever wrote for a
+# secret of an agent or for the SMTP password (``git log -S'"*******"' main``: every mask literal of its history is this
+# one; the Courier header mask, ``courier_support.MASKED_HEADER_VALUE``, is CoreHub's own and read apart). So the import
+# accepts exactly this one as a mask, no other run of asterisks: ``****`` is a value someone typed, a password like any
+# other, as CoreHub reads it (``isExportMask``).
 MASKED_SECRET = "*******"
-_MASKED = re.compile(r"\*{3,}")
 
-# What CoreHub answers in place of a secret it does not reveal.
+# What CoreHub answers in place of a secret it does not reveal, and what it reads in a request as "keep the secret
+# stored here" (a CoreHub with the metadata export does so in an agent's credentials and specific configuration).
 COREHUB_HIDDEN_SECRET = "<hidden>"
 
 # The maps of an agent's entry that hold secrets: the start of a secret's field path.
@@ -94,8 +99,8 @@ def is_sealed(value: Any) -> bool:
 
 
 def is_masked(value: Any) -> bool:
-    """Whether ``value`` stands for a secret an export left out."""
-    return isinstance(value, str) and _MASKED.fullmatch(value) is not None
+    """Whether ``value`` is the mask an export writes for a secret it left out: exactly :data:`MASKED_SECRET`."""
+    return value == MASKED_SECRET
 
 
 def crypto_available() -> bool:

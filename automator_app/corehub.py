@@ -2074,7 +2074,7 @@ def _backup_agent_key(agent_type: Any, agent_tag: Any, host_credentials: Any, ra
 
 
 def _is_masked_secret(value: Any) -> bool:
-    """True for the placeholder of a secret that was not exported: ours (any run of asterisks) or Core Hub's."""
+    """True for the placeholder of a secret that was not exported: exactly ours (``*******``) or Core Hub's."""
     return import_secrets.is_not_exported(value)
 
 
@@ -4932,8 +4932,10 @@ def _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, cred
 
 def _bind_config_agent(
     token, pipeline_id, conf_agent, bound_agents, credentials_pending, continue_on_credentials_failure,
+    keep_stored_secrets=False,
 ):
-    """Bind one configured agent to the pipeline and apply its settings (body of import_pipeline_config_only's loop)."""
+    """Bind one configured agent to the pipeline and apply its settings (body of import_pipeline_config_only's loop).
+    ``keep_stored_secrets``: see import_pipeline_config_only."""
     agent_type = conf_agent.get("agentType") or ""
     agent_tag = conf_agent.get("agentTag")
     agent_user_tag = conf_agent.get("agentUserTag") or agent_tag
@@ -4959,10 +4961,17 @@ def _bind_config_agent(
     bound_agents.append(f"{agent_type.upper()} {agent_tag} (id={agent_id})")
 
     # Extract certificate info before processing credentials.
-    # A masked secret of the backup is no value: Core Hub would store the placeholder as the secret
-    host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
-                                                           import_secrets.HOST_CREDENTIALS)
-    custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
+    # A masked secret of the backup is no value, never sent as the mask: left out, or (keep_stored_secrets) sent as
+    # CoreHub's placeholder, which a CoreHub with the metadata export reads as "keep the secret stored here"
+    if keep_stored_secrets:
+        host_credentials = import_secrets.with_placeholders(conf_agent.get("hostCredentials"),
+                                                            import_secrets.HOST_CREDENTIALS)
+        custom_host_credentials = import_secrets.with_placeholders(conf_agent.get("customHostCredentials"),
+                                                                   import_secrets.CUSTOM_CREDENTIALS)
+    else:
+        host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
+                                                               import_secrets.HOST_CREDENTIALS)
+        custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
     # An HTTP agent discovers its Courier definitions: they must exist before it is configured.
     custom_host_credentials = _restore_courier_block(token, pipeline_id, agent_id, conf_agent, custom_host_credentials)
 
@@ -4992,8 +5001,8 @@ def _bind_config_agent(
 
     # Apply specific configuration if present. Sent even when the credentials are pending: whether
     # CoreHub takes it without working credentials is not known, so a refusal is recorded, not fatal.
-    specific_conf = import_secrets.without_not_exported(conf_agent.get("specificConfiguration"),
-                                                        import_secrets.SPECIFIC_CONFIGURATION)
+    settle = import_secrets.with_placeholders if keep_stored_secrets else import_secrets.without_not_exported
+    specific_conf = settle(conf_agent.get("specificConfiguration"), import_secrets.SPECIFIC_CONFIGURATION)
     if specific_conf:
         _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, credentials_pending)
 
@@ -5089,8 +5098,14 @@ def import_pipeline_config_only(
     on_existing_name: str = "suffix",
     cleanup_on_failure: bool = False,
     continue_on_credentials_failure: bool = False,
+    keep_stored_secrets: bool = False,
 ) -> Dict[str, Any]:
     """Create a pipeline and bind agents from a single config object.
+
+    ``keep_stored_secrets``: a secret of an agent other than its password that the config does not hold (``*******``,
+    ``<hidden>``) is sent as CoreHub's placeholder, so that CoreHub keeps the value it has stored there, or stores none.
+    Only for a CoreHub with the metadata export (the caller asks it: ``SealedImport.corehub_keeps_placeholders``): an
+    older one stores the placeholder as the secret. Without it such a secret is left out (as before).
 
     ``continue_on_credentials_failure`` (env GS_IMPORT_CONTINUE_ON_CREDENTIALS_FAILURE): a credentials PUT that
     fails on a connection error or a 5xx no longer stops the import: the agent is listed under
@@ -5152,7 +5167,7 @@ def import_pipeline_config_only(
 
             _bind_config_agent(
                 token, pipeline_id, conf_agent, bound_agents, credentials_pending,
-                continue_on_credentials_failure,
+                continue_on_credentials_failure, keep_stored_secrets=keep_stored_secrets,
             )
 
     except Exception as exc:

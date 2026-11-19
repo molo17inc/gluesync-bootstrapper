@@ -41,8 +41,10 @@ names, else GLUESYNC_STORAGE_KEY, else the storageKey of bootstrap-core-hub.json
 flag. Whoever runs this command has that key, so it is
 handed to the import as the key of this job, whatever the Core Hub user's role (it is never copied into the
 environment the plan's passwordRef reads). This is the only path where the configured key opens anything: the web UI
-and the API open sealed secrets only with a key given with the request. Without it a Core Hub 2.3.2 or later opens them for a SUPER_ADMIN;
-otherwise they count as masked and need the same passwords a masked backup needs.
+and the API open sealed secrets only with a key given with the request. Without it a Core Hub that can open sealed
+secrets (one with the metadata export) opens them for a SUPER_ADMIN; otherwise they count as masked: a password needs
+what the password of a masked backup needs, any other secret is sent as Core Hub's placeholder to a Core Hub with the
+metadata export (it keeps the value it has stored), and refuses the pipeline on an older one (see import_secrets.py).
 
 Exit code: 0 every pipeline fully imported; 2 a pipeline was created/resumed but only partially restored (an
 entity failed or was not created); 1 nothing was imported (or the archive / overrides were refused).
@@ -150,6 +152,10 @@ def _print_preview(preview: dict) -> int:
             print(f"  already in the pipeline: {', '.join(item['conflicts'])} (on existing: {item['onExistingEntity']})")
     print(f"Globals: {preview['globals']}")
     print(f"Total: {preview['totals']['pipelines']} pipeline(s), {preview['totals']['entities']} entities")
+    if preview.get("sealedSecrets"):
+        print(preview["sealedSecrets"])
+    for warning in preview.get("warnings") or []:
+        print(f"WARNING: {warning}")
     for error in preview["errors"]:
         print(f"PROBLEM: {error}")
     return 0 if preview["ok"] else 1

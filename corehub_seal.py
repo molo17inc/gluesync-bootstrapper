@@ -21,9 +21,12 @@
 """CoreHub as the sealer and opener of the ``enc:v1:`` secrets, for an export or an import given no storage key (the
 key configured on the Automator never seals an export: see ``export_secrets``).
 
-A CoreHub 2.3.2 or later seals secrets for a SUPER_ADMIN (``POST /metadata/secrets/seal``) and opens the sealed
-values it receives on the agent credentials, specific configuration, SMTP and OIDC PUTs. Whether it does is asked once
-per CoreHub and token, with an empty seal request, which derives no key.
+A CoreHub with the metadata export (one that has ``POST /metadata/secrets/seal``; which Gluesync release ships it is
+not decided, so no version is named) seals secrets for a SUPER_ADMIN and opens the sealed values it receives on the
+agent credentials, specific configuration, SMTP and OIDC PUTs. Whatever the user's role, it also reads its placeholder
+``<hidden>`` in an agent's credentials and specific configuration as "keep the secret stored here" (see
+``import_secrets``): a seal route that answers, even 403, tells it is one. What it does is asked once per CoreHub
+and token, with an empty seal request, which derives no key.
 
 Each seal call draws a new salt unless it names one (``salt``, standard Base64 of 16 bytes): the calls of one export
 name the salt of its first answer, so that the whole export has one salt (an import derives at most
@@ -47,7 +50,7 @@ MAX_VALUES_PER_CALL = 10_000
 # What the probe finds out.
 SEALS = "seals"  # CoreHub seals for this user, and opens what it receives
 NOT_SUPER_ADMIN = "not-super-admin"  # CoreHub seals, but only for a SUPER_ADMIN
-UNSUPPORTED = "unsupported"  # a CoreHub before 2.3.2
+UNSUPPORTED = "unsupported"  # a CoreHub without the metadata export (an older one)
 UNREACHABLE = "unreachable"  # no definite answer: CoreHub could not be reached, or answered with an error
 
 # What an older CoreHub (404, 405) or a user who is not a SUPER_ADMIN (403) gets: expected, not a failure to log.

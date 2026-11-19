@@ -25,14 +25,16 @@ and the answer of ``GET /api/export/webhooks``; see below).
 One :class:`SecretWriter` per export. Without "Include secrets" every secret is masked (the OIDC client secret
 blank, which CoreHub reads as "keep the one you have" while its OIDC is enabled). With it:
 
-1. a storage key given for this export (typed in the Export card, ``storage_key`` in the body of a POST export
-   route): the Automator seals them itself, with that key, and CoreHub is not asked to seal. The export says that its
-   values open only with exactly that key (and, when the key typed is the public default one, that anyone can open
-   them). Never a word about the key itself: no fingerprint, no comparison with any other key;
-2. else CoreHub seals them (2.3.2 and later, for a SUPER_ADMIN): its own storage key is by definition the one its
-   import opens them with. When one of its seal calls fails, the values of that call and every secret after them in
-   the export are masked, and the export says why;
-3. else (a CoreHub before 2.3.2, a user who is not a SUPER_ADMIN, a CoreHub that could not be asked) they are masked,
+1. a storage key given for this export (typed in the Export card, ``storage_key`` or ``storageKey`` in the body of a
+   POST export route): the Automator seals them itself, with that key, and CoreHub is not asked to seal. Once it has
+   sealed a value, the export says that its values open only with exactly that key (and, when the key typed is the
+   public default one, that anyone can open them); an export that sealed nothing says nothing of the key. Never a word
+   about the key itself: no fingerprint, no comparison with any other key;
+2. else CoreHub seals them (a CoreHub that can seal secrets, the one with the metadata export, for a SUPER_ADMIN): its
+   own storage key is by definition the one its import opens them with. When one of its seal calls fails, the values
+   of that call and every secret after them in the export are masked, and the export says why;
+3. else (a CoreHub without the metadata export, a user who is not a SUPER_ADMIN, a CoreHub that could not be asked)
+   they are masked,
    and the export says why.
 
 The key configured on the Automator (``GLUESYNC_STORAGE_KEY``, ``bootstrap-core-hub.json``: see ``utils.storage_key``)
@@ -80,7 +82,8 @@ logger = logging.getLogger(__name__)
 # The field path a secret is sealed with, wherever the file holds it.
 SMTP_PASSWORD_FIELD = "smtp.password"
 COURIER_HEADER_FIELD = "courier.endpoint.headers.{index}.valueTemplate"
-# The client secret of the OIDC configuration of a full CoreHub backup. CoreHub 2.3.2+ opens it on PUT /oidc/configuration.
+# The client secret of the OIDC configuration of a full CoreHub backup. A CoreHub with the metadata export opens it on
+# PUT /oidc/configuration.
 OIDC_CLIENT_SECRET_FIELD = "oidc.clientSecret"
 
 # The note an archive carries when its secrets are not all sealed, sealed with the public default key, or (the
@@ -115,8 +118,9 @@ GIVEN_KEY_NOTE = (
 )
 _HOW_TO_SEAL = (
     "To export them sealed, give the Core Hub storage key with the export (the \"Core Hub storage key\" field of the "
-    "Export card, storage_key in the body of a POST export route), or export from a Core Hub 2.3.2 or later signed in "
-    "as a SUPER_ADMIN. A key configured on the Automator never seals an export."
+    "Export card, storage_key in the body of a POST export route), or export from a Core Hub that can seal secrets "
+    "(one with the metadata export) signed in as a SUPER_ADMIN. A key configured on the Automator never seals an "
+    "export."
 )
 # A user who is not a SUPER_ADMIN is not shown the secrets: no storage key helps.
 _HOW_TO_SEAL_AS_SUPER_ADMIN = "To export them, export signed in as a SUPER_ADMIN."
@@ -125,8 +129,8 @@ _HOW_TO_SEAL_AS_SUPER_ADMIN = "To export them, export signed in as a SUPER_ADMIN
 CANNOT_SEAL_WITH_GIVEN_KEY = (
     "Secrets were masked, not exported: this build of the Automator cannot seal them with the storage key given for "
     "this export (the 'cryptography' package is missing), and Core Hub was not asked to seal them instead (they would "
-    "open only with its own storage key). Export with a build that has it, or without a key from a Core Hub 2.3.2 or "
-    "later signed in as a SUPER_ADMIN."
+    "open only with its own storage key). Export with a build that has it, or without a key from a Core Hub that can "
+    "seal secrets (one with the metadata export) signed in as a SUPER_ADMIN."
 )
 
 # One item of a batch: the field path, the clear text, and what to write when it is masked.
@@ -171,8 +175,10 @@ class SecretWriter:
 
     @classmethod
     def sealing_locally(cls, storage_key: StorageKey) -> "SecretWriter":
-        """Sealed here with ``storage_key``, the key given for this export: CoreHub is not asked to seal."""
-        return cls(LOCAL, storage_key=storage_key, warnings=_given_key_warnings(storage_key))
+        """Sealed here with ``storage_key``, the key given for this export: CoreHub is not asked to seal. What the
+        export then says about that key is said once a value is sealed with it, never for an export that sealed
+        nothing."""
+        return cls(LOCAL, storage_key=storage_key)
 
     @classmethod
     def sealing_on_corehub(cls, token: str, fetch: Any = None) -> "SecretWriter":
@@ -209,14 +215,14 @@ class SecretWriter:
         """Count the secrets of ``items`` CoreHub did not show, when the export was asked to include them."""
         if self.mode == MASK:
             return
-        withheld = sum(1 for _, text, _ in items if _is_withheld(text))
+        withheld = sum(1 for _, text, mask in items if _is_withheld(text, mask))
         if withheld:
             self._withheld += withheld
             logger.warning("Core Hub did not show %d secret(s) of this export: masked", withheld)
 
     def _written_unsealed(self, text: str, mask: str) -> Optional[str]:
         """What is written for ``text`` without sealing it: None when it is a clear secret to seal."""
-        if self.mode == MASK or _is_withheld(text):
+        if self.mode == MASK or _is_withheld(text, mask):
             return mask
         if is_sealed(text):
             return text
@@ -230,7 +236,11 @@ class SecretWriter:
     def _seal_locally(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
         if self._sealer is None:
             self._sealer = Sealer(self._storage_key.value)
-        return [self._sealer.seal(text, field) for field, text in pairs]
+        sealed: List[Optional[str]] = [self._sealer.seal(text, field) for field, text in pairs]
+        if sealed:
+            for message in _given_key_warnings(self._storage_key):
+                self.warn(message)
+        return sealed
 
     def _seal_on_corehub(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
         if self._seal_failure is None:
@@ -252,8 +262,8 @@ class SecretWriter:
 
 
 def _given_key_warnings(storage_key: StorageKey) -> List[str]:
-    """What an export sealed here with ``storage_key``, the key given for it, says: that its values open only with
-    that key, and whether that key (the user typed it) is the public default one."""
+    """What an export that sealed a value here with ``storage_key``, the key given for it, says: that its values open
+    only with that key, and whether that key (the user typed it) is the public default one."""
     return ([DEFAULT_KEY_WARNING] if storage_key.is_default else []) + [GIVEN_KEY_NOTE]
 
 
@@ -282,9 +292,11 @@ class SecretBatch:
         return _substitute(node, values)
 
 
-def _is_withheld(text: str) -> bool:
-    """Whether CoreHub sent a placeholder in place of a secret: ``<hidden>``, or a run of asterisks."""
-    return text == COREHUB_HIDDEN_SECRET or is_masked(text)
+def _is_withheld(text: str, mask: str) -> bool:
+    """Whether CoreHub sent a placeholder in place of a secret: exactly ``<hidden>``, the export's mask (``*******``),
+    or the mask written for this secret when it is CoreHub's own (the Courier header mask, ``********``). Any other run
+    of asterisks is a value someone stored, written like any other (see ``utils.sealed_secrets.MASKED_SECRET``)."""
+    return text == COREHUB_HIDDEN_SECRET or is_masked(text) or (bool(mask) and text == mask)
 
 
 def withheld_warning(count: int) -> str:
@@ -368,8 +380,7 @@ NO_KEY_GIVEN = "no storage key was given for this export"
 
 def not_sealed_warning(support: str) -> str:
     """Why an export with "Include secrets" and no storage key given for it masks them, and what to do about it."""
-    reason = _WHY_CORE_HUB_DID_NOT_SEAL.get(support, "this Core Hub cannot seal secrets (it needs Gluesync 2.3.2 or "
-                                                     "later)")
+    reason = _WHY_CORE_HUB_DID_NOT_SEAL.get(support, "this Core Hub cannot seal secrets (it has no metadata export)")
     if support == corehub_seal.NOT_SUPER_ADMIN:
         how = _HOW_TO_SEAL_AS_SUPER_ADMIN
     elif support == corehub_seal.UNREACHABLE:

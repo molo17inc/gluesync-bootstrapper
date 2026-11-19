@@ -39,8 +39,8 @@ would otherwise seal values that open nowhere. The whitespace is ASCII whitespac
 spaces, tabs, line breaks, vertical tabs and form feeds), what a pasted or written key realistically carries, and a
 set named character by character, as the defaults of the two languages differ beyond it (Python's ``str.strip()``
 strips U+0085 and Kotlin's ``trim()`` does not; both strip a no-break space, U+2000 to U+200A, U+3000 and U+001C to
-U+001F, which are part of a key here). CoreHub strips the same six characters, from 2.3.2, before it derives the key
-of its metadata export (``trim { it in " \t\n\r\u000B\u000C" }``, not ``trim()``), so a key written with such
+U+001F, which are part of a key here). A CoreHub with the metadata export strips the same six characters before it
+derives the key of that export (``trim { it in " \t\n\r\u000B\u000C" }``, not ``trim()``), so a key written with such
 whitespace around it in CoreHub's ``bootstrap-core-hub.json`` still matches the same key typed without it (and the
 other way round); any other character, a no-break space included, is part of the key on both sides. Both test
 suites pin it on the same value: the Automator's opens ``COREHUB_VECTOR`` with keys padded by those six characters,

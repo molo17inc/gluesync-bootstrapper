@@ -82,21 +82,24 @@ class DuplicateEntryTests(unittest.TestCase):
 
 
 class MaskedPasswordTests(unittest.TestCase):
-    def test_any_run_of_asterisks_is_masked(self):
-        for value in ("***", "*******", "**********", " ******* "):
+    def test_only_the_exact_mask_is_masked(self):
+        """Exactly the mask an export writes (the only one any export ever wrote) or Core Hub's <hidden>: any other
+        run of asterisks is a password someone typed, as Core Hub reads it."""
+        for value in ("*******", "<hidden>"):
             with self.subTest(value=value):
                 self.assertTrue(app._is_masked(value))
-        for value in ("", "**", "a*******", None, 7, "p@ss"):
+        for value in ("***", "*****", "**********", " ******* ", "", "**", "a*******", None, 7, "p@ss"):
             with self.subTest(value=value):
                 self.assertFalse(app._is_masked(value))
 
     def test_nested_password_is_found(self):
-        self.assertTrue(app._has_masked_password([{"hostCredentials": {"password": "*****"}}]))
-        self.assertTrue(app._has_masked_password({"x": {"customHostCredentials": {"password": "***"}}}))
+        self.assertTrue(app._has_masked_password([{"hostCredentials": {"password": "*******"}}]))
+        self.assertTrue(app._has_masked_password({"x": {"customHostCredentials": {"password": "*******"}}}))
         self.assertFalse(app._has_masked_password([{"hostCredentials": {"password": "real"}}]))
+        self.assertFalse(app._has_masked_password([{"hostCredentials": {"password": "*****"}}]))
 
     def test_parse_refuses_masked_unless_allowed(self):
-        text = yaml.safe_dump({"agents": [{"agentId": "a", "hostCredentials": {"password": "**********"}}]})
+        text = yaml.safe_dump({"agents": [{"agentId": "a", "hostCredentials": {"password": "*******"}}]})
         with self.assertRaises(HTTPException) as ctx:
             app._parse_agents_config(text, "Import")
         self.assertEqual(ctx.exception.status_code, 400)
@@ -104,8 +107,9 @@ class MaskedPasswordTests(unittest.TestCase):
         self.assertEqual(len(agents), 1)
 
     def test_password_state_reports_masked_as_missing(self):
-        state = app._backup_password_state({"hostCredentials": {"password": "*****"}})
+        state = app._backup_password_state({"hostCredentials": {"password": "*******"}})
         self.assertTrue(state.startswith("missing"))
+        self.assertEqual("from backup", app._backup_password_state({"hostCredentials": {"password": "*****"}}))
 
 
 if __name__ == "__main__":
