@@ -171,7 +171,7 @@ def _storage_key(args: argparse.Namespace) -> tuple[bool, Any]:
 
     if not args.storage_key_env:
         return True, configured_storage_key()
-    key = os.getenv(args.storage_key_env)
+    key = (os.getenv(args.storage_key_env) or "").strip()
     if not key:
         print(f"Set the Core Hub storage key in ${args.storage_key_env}", file=sys.stderr)
         return False, None

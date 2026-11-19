@@ -30,6 +30,9 @@ An export seals with the first of them (sealing reveals nothing). An import open
 job (see ``import_secrets``): the configured key never opens a sealed value in the web UI or the API, whatever the
 session; the headless importer, which the holder of the key runs, resolves it itself and gives it for its job.
 
+The whitespace around a key, wherever it comes from, is not part of it: a key pasted with a space or a line break
+would otherwise seal values that open nowhere. A key that is blank without it is no key.
+
 The key is a secret: it is never logged, written to a file or put in a URL, and :class:`StorageKey` never shows it.
 """
 
@@ -54,12 +57,13 @@ EXPLICIT_SOURCE = "the key given for this job"
 
 
 class StorageKey:
-    """A CoreHub storage key and where it was found. Its text never shows in a repr, a log or an error."""
+    """A CoreHub storage key, without the whitespace around it, and where it was found. Its text never shows in a
+    repr, a log or an error."""
 
     __slots__ = ("_value", "source")
 
     def __init__(self, value: str, source: str):
-        self._value = value
+        self._value = value.strip()
         self.source = source
 
     @property
@@ -99,15 +103,15 @@ def _key_of_bootstrap_file(path: str) -> Optional[str]:
         logger.debug("Cannot read the storage key of %s: %s", path, type(error).__name__)
         return None
     key = content.get(STORAGE_KEY_FIELD) if isinstance(content, dict) else None
-    if not isinstance(key, str) or not key:
+    if not isinstance(key, str) or not key.strip():
         logger.debug("%s has no %s", path, STORAGE_KEY_FIELD)
         return None
-    return key
+    return key.strip()
 
 
 def configured_storage_key() -> Optional[StorageKey]:
     """The key configured on the Automator: ``GLUESYNC_STORAGE_KEY``, else the bootstrap file's; None without one."""
-    from_env = os.getenv(STORAGE_KEY_ENV, "")
+    from_env = os.getenv(STORAGE_KEY_ENV, "").strip()
     if from_env:
         return StorageKey(from_env, STORAGE_KEY_ENV)
     path = bootstrap_file_path()
@@ -116,10 +120,10 @@ def configured_storage_key() -> Optional[StorageKey]:
 
 
 def given_storage_key(given: Union[str, StorageKey, None]) -> Optional[StorageKey]:
-    """A key given for one job as a :class:`StorageKey` (its source named when it has none); None for no key."""
-    if isinstance(given, StorageKey):
-        return given if given.value else None
-    return StorageKey(given, EXPLICIT_SOURCE) if given else None
+    """A key given for one job as a :class:`StorageKey` (its source named when it has none), without the whitespace
+    around it; None for no key, or a blank one."""
+    key = given if isinstance(given, StorageKey) else StorageKey(given or "", EXPLICIT_SOURCE)
+    return key if key.value else None
 
 
 def resolve_storage_key(given: Union[str, StorageKey, None] = None) -> Optional[StorageKey]:

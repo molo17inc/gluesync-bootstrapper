@@ -99,8 +99,9 @@ class SchemeTests(unittest.TestCase):
 
     def test_one_opener_derives_a_bounded_number_of_keys(self):
         """Each value names its own salt (and up to 2 000 000 iterations): past MAX_DERIVATIONS salts, a crafted
-        backup gets no more key derivations out of an import, and its values do not open."""
-        self.assertEqual(1000, sealed_secrets.MAX_DERIVATIONS)
+        backup gets no more key derivations out of an import, and its values do not open. An export has one salt
+        (CoreHub's per-request cap is 16 as well)."""
+        self.assertEqual(16, sealed_secrets.MAX_DERIVATIONS)
         sealer = _sealer()
         honest = [sealer.seal(f"s3cr3t-{index}", PASSWORD) for index in range(3)]  # one export: one salt
         crafted = [_with_salt(honest[0], index) for index in range(1, 4)]
@@ -119,6 +120,15 @@ class SchemeTests(unittest.TestCase):
             # A salt already derived still opens.
             self.assertEqual(["s3cr3t-1", "s3cr3t-2"], [opener.open(value, PASSWORD) for value in honest[1:]])
         self.assertEqual(2, derive.call_count)
+
+    def test_the_salt_of_a_sealed_value(self):
+        """What the seal calls of one export name after the first: the salt of its first answer."""
+        self.assertEqual("AAECAwQFBgcICQoLDA0ODw==", sealed_secrets.salt_of(COREHUB_VECTOR))
+        for value in (None, "clear", "enc:v1:remote:hostCredentials.password",
+                      COREHUB_VECTOR.replace("AAECAwQFBgcICQoLDA0ODw==", "AAECAwQ="),
+                      COREHUB_VECTOR.replace("AAECAwQFBgcICQoLDA0ODw==", "not base64!")):
+            with self.subTest(value=value):
+                self.assertIsNone(sealed_secrets.salt_of(value))
 
     def test_an_empty_storage_key_is_refused(self):
         with self.assertRaises(ValueError):

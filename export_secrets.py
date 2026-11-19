@@ -25,14 +25,20 @@ One :class:`SecretWriter` per export. Without "Include secrets" every secret is 
 
 1. CoreHub seals them when it can (2.3.2 and later, for a SUPER_ADMIN): its own storage key is by definition the one
    its import opens them with;
-2. else the Automator seals them itself, with the storage key it was given (see ``utils.storage_key``);
+2. else the Automator seals them itself, with the storage key it was given (see ``utils.storage_key``), and so it does
+   when a seal call to a CoreHub that seals fails (for that call and the rest of the export);
 3. else they are masked, and the export says why.
+
+Sealed with a key given for the export, which may not be CoreHub's, the export says that its values open only with
+exactly that key. Never a word about the key itself: no fingerprint, no comparison with the configured key.
 
 A secret CoreHub did not show (``<hidden>``, a masked Courier header: it shows them to a SUPER_ADMIN only) cannot be
 sealed by anyone: it is masked, and an export "with secrets" says how many were.
 
 The secrets of one file are taken while the file is built and written in one go when it is complete
-(:class:`SecretBatch`): CoreHub seals a whole file with one call, as each call costs a key derivation.
+(:class:`SecretBatch`): CoreHub seals a whole file with one call, as each call costs a key derivation. Every call of
+one export after the first names the salt of the first answer, so that the export has one salt, as one the Automator
+seals itself: an import derives at most ``utils.sealed_secrets.MAX_DERIVATIONS`` keys.
 """
 
 import copy
@@ -43,7 +49,7 @@ import corehub_seal
 from courier_support import MASKED_HEADER_VALUE
 from utils import sealed_secrets
 from utils.sealed_secrets import COREHUB_HIDDEN_SECRET, MASKED_SECRET, Sealer, is_masked, is_sealed, write_secrets
-from utils.storage_key import StorageKey, resolve_storage_key
+from utils.storage_key import StorageKey, given_storage_key, resolve_storage_key
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,11 @@ REMOTE = "remote"
 DEFAULT_KEY_WARNING = (
     "The secrets are sealed with the default Core Hub storage key, which is public: anyone who has this export can "
     "open them. Keep the export as safe as the secrets themselves."
+)
+# What an export sealed with a key given for it says: that key may not be the one of any Core Hub.
+GIVEN_KEY_NOTE = (
+    "The secrets are sealed with the storage key given for this export: they open only with exactly that key. A Core "
+    "Hub opens them only if that is its storage key; else give that same key with the import."
 )
 _HOW_TO_SEAL = (
     "To export them sealed, give the Automator the Core Hub storage key (GLUESYNC_STORAGE_KEY, or the "
@@ -90,15 +101,20 @@ class SecretWriter:
     say about them in ``warnings`` (each one is logged once too)."""
 
     def __init__(self, mode: str, *, storage_key: Optional[StorageKey] = None, token: Optional[str] = None,
-                 fetch: Any = None, warnings: Optional[List[str]] = None):
+                 fetch: Any = None, warnings: Optional[List[str]] = None, key_given: bool = False):
         self.mode = mode
         self._warnings: List[str] = []
         # How many secrets CoreHub did not show, so that nobody could seal them (an export "with secrets" only).
         self._withheld = 0
+        # The key the Automator seals with (sealing remotely: when a seal call fails), and whether it was given for
+        # this export rather than configured on the Automator.
         self._storage_key = storage_key
+        self._key_given = key_given
         self._sealer: Optional[Sealer] = None
         self._token = token
         self._fetch = fetch
+        # The salt CoreHub drew for the first seal call of this export: every later call names it.
+        self._salt: Optional[str] = None
         for message in warnings or ():
             self.warn(message)
 
@@ -107,12 +123,16 @@ class SecretWriter:
         return cls(MASK, warnings=warnings)
 
     @classmethod
-    def sealing_locally(cls, storage_key: StorageKey) -> "SecretWriter":
-        return cls(LOCAL, storage_key=storage_key, warnings=[DEFAULT_KEY_WARNING] if storage_key.is_default else None)
+    def sealing_locally(cls, storage_key: StorageKey, given: bool = False) -> "SecretWriter":
+        """Sealed here with ``storage_key``, ``given`` for this export (else configured on the Automator)."""
+        return cls(LOCAL, storage_key=storage_key, key_given=given, warnings=_local_warnings(storage_key, given))
 
     @classmethod
-    def sealing_on_corehub(cls, token: str, fetch: Any = None) -> "SecretWriter":
-        return cls(REMOTE, token=token, fetch=fetch)
+    def sealing_on_corehub(cls, token: str, fetch: Any = None, fallback: Optional[StorageKey] = None,
+                           given: bool = False) -> "SecretWriter":
+        """Sealed by CoreHub; when a seal call fails, sealed here with ``fallback`` (``given`` for this export, else
+        configured on the Automator), or masked without one."""
+        return cls(REMOTE, token=token, fetch=fetch, storage_key=fallback, key_given=given)
 
     @property
     def warnings(self) -> List[str]:
@@ -157,21 +177,44 @@ class SecretWriter:
 
     def _seal(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
         if self.mode == LOCAL:
-            if self._sealer is None:
-                self._sealer = Sealer(self._storage_key.value)
-            return [self._sealer.seal(text, field) for field, text in pairs]
+            return self._seal_locally(pairs)
         return self._seal_on_corehub(pairs)
+
+    def _seal_locally(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
+        if self._sealer is None:
+            self._sealer = Sealer(self._storage_key.value)
+        return [self._sealer.seal(text, field) for field, text in pairs]
 
     def _seal_on_corehub(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
         try:
-            sealed, default_key = corehub_seal.seal(pairs, self._token, fetch=self._fetch)
+            sealed, default_key = corehub_seal.seal(pairs, self._token, fetch=self._fetch, salt=self._salt)
         except corehub_seal.SealError as error:
-            self.warn(f"Core Hub did not seal {len(pairs)} secret(s), which are masked instead: {error}. "
-                      f"Export again to have them sealed.")
-            return [None] * len(pairs)
+            return self._after_failed_seal(pairs, error)
         if default_key:
             self.warn(DEFAULT_KEY_WARNING)
+        if self._salt is None and sealed:
+            self._salt = sealed_secrets.salt_of(sealed[0])
         return list(sealed)
+
+    def _after_failed_seal(self, pairs: List[Tuple[str, str]], error: Exception) -> List[Optional[str]]:
+        """What is written for ``pairs`` CoreHub did not seal: sealed here with the key the Automator has, and so is
+        the rest of the export; masked without one. The warning says which (never where the key is)."""
+        failed = f"Core Hub did not seal {len(pairs)} secret(s)"
+        if self._storage_key is None:
+            self.warn(f"{failed}, which are masked instead: {error}. Export again to have them sealed.")
+            return [None] * len(pairs)
+        whose = "given for this export" if self._key_given else "configured on the Automator"
+        self.warn(f"{failed}: {error}. The Automator sealed them, and the rest of this export, with the storage key "
+                  f"{whose} instead.")
+        self.mode = LOCAL
+        for message in _local_warnings(self._storage_key, self._key_given):
+            self.warn(message)
+        return self._seal_locally(pairs)
+
+
+def _local_warnings(storage_key: StorageKey, given: bool) -> List[str]:
+    """What an export sealed here with ``storage_key`` (``given`` for it, else configured on the Automator) says."""
+    return ([DEFAULT_KEY_WARNING] if storage_key.is_default else []) + ([GIVEN_KEY_NOTE] if given else [])
 
 
 class SecretBatch:
@@ -291,17 +334,20 @@ def not_sealed_warning(support: str, storage_key: Optional[StorageKey]) -> str:
 
 def secret_writer_for_export(token: str, include_secrets: bool, storage_key: Optional[str] = None,
                              fetch: Any = None) -> SecretWriter:
-    """The writer of one export. ``storage_key`` is a key given for this export: it comes before the configured one.
-    For a user who is not a SUPER_ADMIN, CoreHub does not show most secrets: the writer says how many."""
+    """The writer of one export. ``storage_key`` is a key given for this export: it comes before the configured one,
+    to seal when CoreHub cannot, or when one of its seal calls fails. For a user who is not a SUPER_ADMIN, CoreHub does
+    not show most secrets: the writer says how many."""
     if not include_secrets:
         return SecretWriter.masking()
     support = corehub_seal.seal_support(token, fetch=fetch)
+    given = given_storage_key(storage_key)
+    key = resolve_storage_key(given)
+    usable = key if key is not None and sealed_secrets.crypto_available() else None
     if support == corehub_seal.SEALS:
-        return SecretWriter.sealing_on_corehub(token, fetch)
-    key = resolve_storage_key(storage_key)
-    if key is not None and sealed_secrets.crypto_available():
-        logger.info("Sealing the secrets of this export with the storage key from %s", key.source)
-        return SecretWriter.sealing_locally(key)
+        return SecretWriter.sealing_on_corehub(token, fetch, fallback=usable, given=given is not None)
+    if usable is not None:
+        logger.info("Sealing the secrets of this export with the storage key from %s", usable.source)
+        return SecretWriter.sealing_locally(usable, given=given is not None)
     return SecretWriter.masking([not_sealed_warning(support, key)])
 
 

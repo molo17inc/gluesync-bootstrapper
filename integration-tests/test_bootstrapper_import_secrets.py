@@ -398,9 +398,19 @@ class KeyChoiceTests(_Case):
                         sealed.open_agents([entry])
                         self.assertNotEqual("tgt-pass", entry["hostCredentials"]["password"])
                         self.assertNotEqual(import_secrets.OPENED, sealed.outcome(entry, "hostCredentials.password"))
-                        self.assertIn(f"no storage key was given with the import (the one configured on the "
-                                      f"Automator, {where}, is used only by the headless importer: give the key "
-                                      "with the import)", sealed.why_not_opened())
+                        self.assertIn("no storage key was given with the import (a key configured on the "
+                                      "Automator is used only by the headless importer: give the key with the "
+                                      "import)", sealed.why_not_opened())
+                        self.assertNotIn(where, sealed.why_not_opened(), "where the key is is not told")
+
+    def test_a_key_given_with_whitespace_around_it_opens_and_is_hidden_without_it(self):
+        registry = import_plan.SecretRegistry()
+        entry = _sealed(_target_agent())
+        sealed = import_secrets.SealedImport(TOKEN, storage_key=f"  {STORAGE_KEY}\n", fetch=FakeHub(),
+                                             registry=registry)
+        sealed.open_agents([entry])
+        self.assertEqual("tgt-pass", entry["hostCredentials"]["password"])
+        self.assertEqual("key ***.", registry.redact(f"key {STORAGE_KEY}."))
 
     def test_a_key_given_for_the_job_opens_for_any_user(self):
         """Whoever types the key already has it."""
@@ -952,7 +962,10 @@ class WebRoutesNeverOpenWithTheConfiguredKeyTests(_ArchiveCase):
                         self.assertFalse([secret for secret in self.CLEAR_SECRETS if secret in sent], sent)
 
     def assertNotOpenedBecauseOfTheHeadlessImporter(self, text, where):
-        self.assertIn(f"the one configured on the Automator, {where}, is used only by the headless importer", text)
+        self.assertIn("a key configured on the Automator is used only by the headless importer", text)
+        self.assertNotIn(f"Automator, {where}", text, "a web user is not told where the key is configured")
+        if where != storage_key.STORAGE_KEY_ENV:  # the variable's name is in the how-to of every message, a path not
+            self.assertNotIn(where, text, "a web user is not told where the key is configured")
 
     def test_import_all_and_validate(self):
         def check(hub, where, opens):
@@ -1036,6 +1049,16 @@ class HeadlessImporterTests(_Case):
         self.assertTrue(ok)
         self.assertEqual((STORAGE_KEY, "MY_HUB_KEY"), (key.value, key.source))
         self.assertEqual(OTHER_KEY, os.environ[storage_key.STORAGE_KEY_ENV], "never copied into the environment")
+
+    def test_whitespace_around_the_key_in_the_variable_is_not_part_of_it(self):
+        os.environ["MY_HUB_KEY"] = f" {STORAGE_KEY}\n"
+        ok, key = import_backup._storage_key(import_backup._parse_args(["b.zip", "--storage-key-env", "MY_HUB_KEY"]))
+        self.assertEqual((True, STORAGE_KEY), (ok, key.value))
+        os.environ["MY_HUB_KEY"] = " \n"
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual((False, None), import_backup._storage_key(
+                import_backup._parse_args(["b.zip", "--storage-key-env", "MY_HUB_KEY"])))
+        self.assertIn("$MY_HUB_KEY", stderr.getvalue(), "a blank variable is an unset one")
 
     def test_an_unset_variable_stops_the_import_without_showing_anything(self):
         args = import_backup._parse_args(["backup.zip", "--storage-key-env", "NOT_SET_HERE"])

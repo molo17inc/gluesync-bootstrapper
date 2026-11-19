@@ -26,8 +26,9 @@ the key configured on the Automator), which the operator who holds that key runs
 never opens a sealed value on its own: anyone who can reach the Automator could have it open them and send the clear
 values to a host of their choice (the web login takes any Core Hub, so neither the session nor its role can vouch for
 the caller). One that does not open here goes to CoreHub as it is when CoreHub opens sealed secrets
-(2.3.2 and later, for a SUPER_ADMIN): the agent credentials, the specific configuration and the SMTP password.
-Otherwise, and always for a Courier header value (CoreHub does not open those yet), it is treated as not exported:
+(2.3.2 and later, for a SUPER_ADMIN): the agent credentials, the specific configuration, the SMTP password and the
+OIDC client secret (its PUT /oidc/configuration opens it). Otherwise, and always for a Courier header value (CoreHub
+does not open those yet: only the key does), it is treated as not exported:
 it becomes the placeholder an export writes, so the import asks for it (agent overrides,
 ``GS_IMPORT_AGENT_PASSWORD_<TAG>``, the passwords of the Customize step) or refuses, naming the field and what to do.
 
@@ -74,7 +75,7 @@ _OUTCOMES = (OPENED, PASSED, NOT_OPENED)
 
 # CoreHub was not asked whether it opens sealed secrets: there is no session (an offline analysis of a backup).
 _NOT_ASKED = "not-asked"
-# The key configured on the Automator was not looked for yet (it is looked for only to say why nothing opened).
+# Whether a key is configured on the Automator was not looked up yet (it is, only to say why nothing opened).
 _NOT_LOOKED_FOR = object()
 
 # What CoreHub takes as "keep the SMTP password you have": its SMTP configuration requires the field, so a PUT that
@@ -211,10 +212,10 @@ class SealedImport:
         self._registry = registry
         self._given = given_storage_key(storage_key)
         self._crypto = sealed_secrets.crypto_available()
-        # The opener of the given key, made when a value is first tried; where the configured key is, looked for only
-        # to say why nothing opened (its text is never kept here).
+        # The opener of the given key, made when a value is first tried; whether a key is configured, looked up only
+        # to say why nothing opened (neither its text nor where it is is kept here).
         self._opener: Optional[Opener] = None
-        self._configured_source: Any = _NOT_LOOKED_FOR
+        self._configured: Any = _NOT_LOOKED_FOR
         self._support: Optional[str] = None
         self._opened: List[str] = []
         self._agents: Dict[AgentRef, Dict[str, List[str]]] = {}
@@ -256,19 +257,18 @@ class SealedImport:
             self._support = corehub_seal.seal_support(self._token, fetch=self._fetch) if self._token else _NOT_ASKED
         return self._support == corehub_seal.SEALS
 
-    def _configured_key_source(self) -> Optional[str]:
-        """Where the key configured on the Automator is (None without one), for a message only: it opens nothing."""
-        if self._configured_source is _NOT_LOOKED_FOR:
-            configured = configured_storage_key()
-            self._configured_source = configured.source if configured is not None else None
-        return self._configured_source
+    def _has_configured_key(self) -> bool:
+        """Whether a key is configured on the Automator, for a message only: it opens nothing here."""
+        if self._configured is _NOT_LOOKED_FOR:
+            self._configured = configured_storage_key() is not None
+        return bool(self._configured)
 
     def _no_key_reason(self) -> str:
-        configured = self._configured_key_source()
-        if configured is None:
+        if not self._has_configured_key():
             return "the Automator has no storage key"
-        return (f"no storage key was given with the import (the one configured on the Automator, {configured}, is "
-                "used only by the headless importer: give the key with the import)")
+        # Never where the key is configured: anyone who can reach the Automator reads this message.
+        return ("no storage key was given with the import (a key configured on the Automator is used only by the "
+                "headless importer: give the key with the import)")
 
     def _local_reason(self) -> str:
         if self._given is None:

@@ -236,11 +236,14 @@
                   </label>
                   <span class="hint-text" id="export-storage-key-hint" hidden
                     >Only needed when Core Hub cannot seal the secrets for you:
-                    a Core Hub older than 2.3.2. Never needed otherwise. Core
-                    Hub shows the secrets to a SUPER_ADMIN only: signed in as
-                    another user they are masked, with or without a key. It is
-                    the storageKey of the Core Hub's "bootstrap-core-hub.json";
-                    it is sent with this export only and never stored.</span
+                    a Core Hub older than 2.3.2 (or one whose seal call fails).
+                    Never needed otherwise. Sealed with it, the secrets open only
+                    with exactly this key: a Core Hub opens them only if it is
+                    its storage key. Core Hub shows the secrets to a SUPER_ADMIN
+                    only: signed in as another user they are masked, with or
+                    without a key. It is the storageKey of the Core Hub's
+                    "bootstrap-core-hub.json"; it is sent with this export only
+                    and never stored.</span
                   >
                 </fieldset>
                 <fieldset class="fieldset">
@@ -483,8 +486,9 @@
                     to open them here: the key configured on the Automator is
                     used only by the headless importer, never by this page. Not
                     needed when this Core Hub made it and is 2.3.2 or later
-                    (signed in as a SUPER_ADMIN). Sent with each request only,
-                    never stored.</span
+                    (signed in as a SUPER_ADMIN), except for the values of
+                    Courier headers: Core Hub does not open those, only the key
+                    does. Sent with each request only, never stored.</span
                   >
                   <div class="button-group">
                     <button

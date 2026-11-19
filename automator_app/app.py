@@ -78,6 +78,52 @@ from .version import get_version
 logger = logging.getLogger(__name__)
 
 
+def _redacted_arg(arg: Any) -> Any:
+    """One argument of a log record with its secrets hidden: a text redacted; anything else as it is, unless its text
+    shows a secret (then that text, redacted)."""
+    if isinstance(arg, str):
+        return import_plan.SECRETS.redact(arg)
+    if arg is None or isinstance(arg, (bool, int, float)):
+        return arg
+    text = str(arg)
+    redacted = import_plan.SECRETS.redact(text)
+    return arg if redacted == text else redacted
+
+
+def _redacted_args(args: Any) -> Any:
+    """The arguments of a log record redacted one by one, in their shape: a tuple, or logging's single mapping."""
+    if isinstance(args, tuple):
+        return tuple(_redacted_arg(arg) for arg in args)
+    if isinstance(args, dict):
+        return {key: _redacted_arg(value) for key, value in args.items()}
+    return args
+
+
+def _message_of(record: logging.LogRecord) -> Optional[str]:
+    try:
+        return record.getMessage()
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _redact_record(record: logging.LogRecord) -> None:
+    """Hide the secrets of a record's message. Its arguments are redacted, keeping their shape (uvicorn's access
+    formatter unpacks them); only when a secret spans the format and an argument is the message replaced by its
+    redacted text."""
+    message = _message_of(record)
+    if message is None:
+        return
+    redacted = import_plan.SECRETS.redact(message)
+    if redacted == message:
+        return
+    if record.args:
+        record.args = _redacted_args(record.args)
+        message = _message_of(record)
+        if message is not None and import_plan.SECRETS.redact(message) == message:
+            return
+    record.msg, record.args = redacted, None
+
+
 def _install_log_redaction() -> None:
     """Hide passwords from every log record of the process (``password=...`` / ``"password": ...`` and the exact
     agent passwords of the imports in progress), tracebacks included. Installed once."""
@@ -87,13 +133,7 @@ def _install_log_redaction() -> None:
 
     def factory(*args, **kwargs):
         record = previous(*args, **kwargs)
-        try:
-            message = record.getMessage()
-        except Exception:  # pylint: disable=broad-except
-            return record
-        redacted = import_plan.SECRETS.redact(message)
-        if redacted != message:
-            record.msg, record.args = redacted, None
+        _redact_record(record)
         if record.exc_info and not record.exc_text:
             record.exc_text = import_plan.SECRETS.redact(logging.Formatter().formatException(record.exc_info))
         return record
@@ -487,9 +527,10 @@ class ExportRequest(BaseModel):
     include_secrets: bool = False
     # Kept in memory for this export only and never shown, not even in a repr.
     storage_key: Optional[str] = Field(None, repr=False, description=(
-        "The Core Hub storage key, to seal the secrets when Core Hub cannot (older than 2.3.2); it comes before the "
-        "key configured on the Automator. Not needed otherwise. A user who is not a SUPER_ADMIN is not shown the "
-        "secrets: no key helps, the export says how many are masked."))
+        "The Core Hub storage key, to seal the secrets when Core Hub cannot (older than 2.3.2) or one of its seal calls "
+        "fails; it comes before the key configured on the Automator, and the values sealed with it open only with "
+        "exactly that key (the whitespace around it is not part of it). Not needed otherwise. A user who is not a "
+        "SUPER_ADMIN is not shown the secrets: no key helps, the export says how many are masked."))
 
 
 class FullBackupRequest(ExportRequest):
@@ -768,11 +809,17 @@ def _export_warnings_header(warnings: list[str]) -> Dict[str, str]:
     return {EXPORT_WARNINGS_HEADER: json.dumps(warnings)} if warnings else {}
 
 
+def _storage_key_texts(storage_key: Optional[str]) -> list[str]:
+    """The texts to hide of a storage key given with a request: as given, and as used (without the whitespace
+    around it)."""
+    return [storage_key, storage_key.strip()] if storage_key else []
+
+
 @contextlib.contextmanager
 def _storage_key_hidden(storage_key: Optional[str]):
     """Hide a storage key given with a request from every log record while the request uses it."""
     owner = object()
-    import_plan.SECRETS.add(owner, [storage_key] if storage_key else [])
+    import_plan.SECRETS.add(owner, _storage_key_texts(storage_key))
     try:
         yield
     finally:
@@ -860,8 +907,8 @@ def _export_full_backup_with_options(request: FullBackupRequest):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     warnings: list[str] = []
-    try:
-        with _storage_key_hidden(request.storage_key):
+    with _storage_key_hidden(request.storage_key):
+        try:
             zip_data = corehub.export_full_corehub_backup(
                 token=state.token,
                 base_url=state.base_url,
@@ -874,9 +921,9 @@ def _export_full_backup_with_options(request: FullBackupRequest):
                 storage_key=request.storage_key,
                 warnings=warnings,
             )
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to export full CoreHub backup")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to export full CoreHub backup")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return _full_backup_attachment(zip_data, warnings, ZIP_MEDIA_TYPE)
 
@@ -1668,8 +1715,8 @@ def _export_pipeline(pipeline_id: str, include_secrets: bool = False, storage_ke
     _require_session()
 
     warnings: list[str] = []
-    try:
-        with _storage_key_hidden(storage_key):
+    with _storage_key_hidden(storage_key):
+        try:
             payload, media_type, filename = corehub.export_pipeline_entities_package(
                 token=state.token,
                 base_url=state.base_url,
@@ -1681,12 +1728,12 @@ def _export_pipeline(pipeline_id: str, include_secrets: bool = False, storage_ke
                 storage_key=storage_key,
                 warnings=warnings,
             )
-    except PipelineInMaintenanceError as exc:
-        logger.info("Pipeline %s skipped from backup: %s", pipeline_id, exc)
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to export pipeline %s", pipeline_id)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except PipelineInMaintenanceError as exc:
+            logger.info("Pipeline %s skipped from backup: %s", pipeline_id, exc)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to export pipeline %s", pipeline_id)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return _attachment(payload, media_type, filename, _export_warnings_header(warnings))
 
@@ -1715,8 +1762,8 @@ def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False
     _require_session()
 
     warnings: list[str] = []
-    try:
-        with _storage_key_hidden(storage_key):
+    with _storage_key_hidden(storage_key):
+        try:
             zip_data = corehub.export_pipeline_full_backup(
                 token=state.token,
                 base_url=state.base_url,
@@ -1728,12 +1775,12 @@ def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False
                 storage_key=storage_key,
                 warnings=warnings,
             )
-    except PipelineInMaintenanceError as exc:
-        logger.info("Pipeline %s skipped from full backup: %s", pipeline_id, exc)
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to export full backup for pipeline %s", pipeline_id)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except PipelineInMaintenanceError as exc:
+            logger.info("Pipeline %s skipped from full backup: %s", pipeline_id, exc)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to export full backup for pipeline %s", pipeline_id)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # Derive a human-friendly filename aligned with the internal YAML name:
     # backup_<safePipelineName>_<pipelineId>.zip
@@ -4261,7 +4308,8 @@ async def validate_all(
     _require_session()
 
     contents = await _read_nonempty_upload(file)
-    return _validate_archive(contents, storage_key)
+    # in a worker thread: opening sealed values derives keys, which would stall the event loop meanwhile
+    return await run_in_threadpool(_validate_archive, contents, storage_key)
 
 
 async def import_full_backup(
@@ -4275,16 +4323,25 @@ async def import_full_backup(
     domain independently: global configs, SMTP, webhooks, thresholds,
     schedules, and pipelines (agents + entities + UDFs).
     ``storageKey``: the storage key of the Core Hub that made the backup, to
-    open its sealed SMTP password (see import_all); kept in memory only.
+    open its sealed SMTP password and OIDC client secret (see import_all); kept
+    in memory only.
     """
 
     _require_session()
 
     contents = await _read_nonempty_upload(file)
+    # in a worker thread: opening sealed values derives keys, which would stall the event loop meanwhile
+    results = await run_in_threadpool(_import_full_backup, contents, ai_settings_passphrase, storage_key)
+    return ApiMessage(message="Full backup restore completed. " + _summarize_restore(results))
 
-    try:
-        with _storage_key_hidden(storage_key):
-            results = corehub.import_full_corehub_backup(
+
+def _import_full_backup(contents: bytes, ai_settings_passphrase: Optional[str],
+                        storage_key: Optional[str]) -> Dict[str, Any]:
+    """Restore a complete Core Hub backup. The storage key and the secrets it opens are hidden from the logs until a
+    failure is logged."""
+    with _storage_key_hidden(storage_key), _hidden_sealed_import(storage_key) as sealed:
+        try:
+            return corehub.import_full_corehub_backup(
                 token=state.token,
                 base_url=state.base_url,
                 use_ssl=state.use_ssl,
@@ -4293,12 +4350,11 @@ async def import_full_backup(
                 chronos_token=state.chronos_token,
                 ai_settings_passphrase=ai_settings_passphrase,
                 storage_key=storage_key,
+                sealed=sealed,
             )
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to import full CoreHub backup")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    return ApiMessage(message="Full backup restore completed. " + _summarize_restore(results))
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to import full CoreHub backup")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 def _parse_uploaded_yaml(contents: bytes) -> Any:
@@ -4345,11 +4401,21 @@ async def import_oidc(
 
     contents = await _read_nonempty_upload(file)
     oidc_data = _parse_uploaded_yaml(contents)
+    # in a worker thread: opening a sealed value derives a key, which would stall the event loop meanwhile
+    result = await run_in_threadpool(_import_oidc, oidc_data, storage_key)
 
-    try:
-        # A sealed client secret opens with the key given with this request only, hidden from the logs meanwhile.
-        with _hidden_sealed_import(storage_key) as sealed:
-            result = corehub.import_oidc_config(
+    summary_parts = [f"{key}: {res.get('status', 'unknown')}" for key, res in result.items() if isinstance(res, dict)]
+    warning = result.get("warning")
+    return ApiMessage(message="OIDC import completed. " + "; ".join(summary_parts),
+                      warnings=[warning] if warning else None)
+
+
+def _import_oidc(oidc_data: Any, storage_key: Optional[str]) -> Dict[str, Any]:
+    """Restore the OIDC configuration. A sealed client secret opens with the key given with this request only; the
+    key and the secret are hidden from the logs until a failure is logged."""
+    with _hidden_sealed_import(storage_key) as sealed:
+        try:
+            return corehub.import_oidc_config(
                 token=state.token,
                 base_url=state.base_url,
                 use_ssl=state.use_ssl,
@@ -4357,14 +4423,9 @@ async def import_oidc(
                 oidc_data=oidc_data,
                 sealed=sealed,
             )
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to import OIDC config")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    summary_parts = [f"{key}: {res.get('status', 'unknown')}" for key, res in result.items() if isinstance(res, dict)]
-    warning = result.get("warning")
-    return ApiMessage(message="OIDC import completed. " + "; ".join(summary_parts),
-                      warnings=[warning] if warning else None)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to import OIDC config")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # -- customizable import: stored uploads, analysis, preview ---------------------------------------------------
@@ -4983,7 +5044,7 @@ def _locked_preview(contents: bytes, plan: import_plan.ImportPlan,
                     passwords: Dict[str, Dict[str, str]], storage_key: Optional[str] = None) -> Dict[str, Any]:
     owner = object()
     import_plan.SECRETS.add(owner, list(import_plan.secret_values(passwords)) + _env_secret_values(plan, None)
-                            + ([storage_key] if storage_key else []))
+                            + _storage_key_texts(storage_key))
     try:
         with _exclusive_import(), _backup_zip_scope(contents):
             return _preview_import(contents, plan, passwords, storage_key=storage_key)
@@ -5010,8 +5071,8 @@ def _export_all_pipelines(include_secrets: bool = False, storage_key: Optional[s
     _require_session()
 
     warnings: list[str] = []
-    try:
-        with _storage_key_hidden(storage_key):
+    with _storage_key_hidden(storage_key):
+        try:
             zip_data = corehub.export_all_pipelines_yaml(
                 token=state.token,
                 base_url=state.base_url,
@@ -5022,9 +5083,9 @@ def _export_all_pipelines(include_secrets: bool = False, storage_key: Optional[s
                 storage_key=storage_key,
                 warnings=warnings,
             )
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to export all pipelines")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to export all pipelines")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
     filename = f"pipeline_backups_{timestamp}.zip"
@@ -5053,16 +5114,29 @@ def _export_corehub_config(export: Callable[..., Any], failure_message: str, wit
     return JSONResponse(config)
 
 
-def _export_smtp(include_secrets: bool = False, storage_key: Optional[str] = None):
-    """The SMTP settings: the password masked, or sealed with include_secrets (``storage_key``, from a POST body
-    only, seals it when Core Hub cannot). The warnings about it travel in EXPORT_WARNINGS_HEADER."""
+def _export_config_with_secret(export: Callable[..., Any], failure_message: str, include_secrets: bool,
+                               storage_key: Optional[str]):
+    """A global configuration with a secret (``storage_key``, from a POST body only, seals it when Core Hub cannot).
+    The warnings about it travel in EXPORT_WARNINGS_HEADER."""
     warnings: list[str] = []
     with _storage_key_hidden(storage_key):
-        response = _export_corehub_config(corehub.export_smtp_settings, "Failed to export SMTP settings",
-                                          include_secrets=include_secrets, storage_key=storage_key,
-                                          warnings=warnings)
+        response = _export_corehub_config(export, failure_message, include_secrets=include_secrets,
+                                          storage_key=storage_key, warnings=warnings)
     response.headers.update(_export_warnings_header(warnings))
     return response
+
+
+def _export_smtp(include_secrets: bool = False, storage_key: Optional[str] = None):
+    """The SMTP settings: the password masked, or sealed with include_secrets (see _export_config_with_secret)."""
+    return _export_config_with_secret(corehub.export_smtp_settings, "Failed to export SMTP settings",
+                                      include_secrets, storage_key)
+
+
+def _export_oidc(include_secrets: bool = False, storage_key: Optional[str] = None):
+    """The OIDC configuration: the client secret blank, or sealed with include_secrets (see
+    _export_config_with_secret)."""
+    return _export_config_with_secret(corehub.export_oidc_config, "Failed to export OIDC config",
+                                      include_secrets, storage_key)
 
 
 def _export_full_backup(include_secrets: bool = False):
@@ -5135,10 +5209,16 @@ def _register_export_routes(app: FastAPI) -> None:
         """Export user management configuration from CoreHub."""
         return _export_corehub_config(corehub.export_users, "Failed to export users")
 
-    @app.get("/api/export/oidc", responses=_COREHUB_CALL_RESPONSES)
-    async def export_oidc():
-        """Export OIDC configuration from CoreHub."""
-        return _export_corehub_config(corehub.export_oidc_config, "Failed to export OIDC config")
+    @app.get("/api/export/oidc", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_oidc(include_secrets: bool = False):
+        """Export OIDC configuration from CoreHub; the client secret is blank, or sealed with include_secrets."""
+        return _export_oidc(include_secrets)
+
+    @app.post("/api/export/oidc", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
+    async def export_oidc_with_options(request: ExportRequest):
+        """Like GET /api/export/oidc, with the storage key (in the body, never in the URL) that seals the client
+        secret when Core Hub cannot."""
+        return _export_oidc(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/full-backup", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_full_backup(include_secrets: bool = False):

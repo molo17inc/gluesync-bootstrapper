@@ -6,6 +6,7 @@ login (password, apiToken), the AI settings export (passphrase, currentPassword)
 of a certificate upload must show as *** there.
 """
 
+import io
 import logging
 import sys
 import unittest
@@ -113,6 +114,83 @@ class DebugLogTests(unittest.TestCase):
             self.assertNotIn(secret, seal_log)
         self.assertIn("specificConfiguration.connectionString", seal_log)
         self.assertIn(REDACTED, seal_log)
+
+
+class RecordRedactionTests(unittest.TestCase):
+    """The Automator hides the secrets of every log record it makes (automator_app.app's log record factory),
+    keeping the record's arguments in their shape: uvicorn's access formatter unpacks them."""
+
+    SECRET = "the-secret-123"
+
+    @classmethod
+    def setUpClass(cls):
+        import automator_app.app  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
+        import import_plan  # pylint: disable=import-outside-toplevel
+
+        cls.registry = import_plan.SECRETS
+
+    def setUp(self):
+        previous = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previous)
+        owner = object()
+        self.registry.add(owner, [self.SECRET])
+        self.addCleanup(self.registry.discard, owner)
+        self.stream = io.StringIO()
+        self.errors = []
+        self.logger = logging.getLogger("test.record.redaction")
+        self.logger.propagate = False
+        self.logger.setLevel(logging.INFO)
+
+    def _logged(self, formatter, message, *args):
+        """What a handler with ``formatter`` writes for ``message % args``; a formatting error fails the test."""
+        handler = logging.StreamHandler(self.stream)
+        handler.setFormatter(formatter)
+        handler.handleError = lambda record: self.errors.append(sys.exc_info()[1])
+        self.logger.addHandler(handler)
+        try:
+            self.logger.info(message, *args)
+        finally:
+            self.logger.removeHandler(handler)
+        self.assertEqual([], self.errors, "a logging error")
+        return self.stream.getvalue()
+
+    def _access_line(self, path, status):
+        from uvicorn.logging import AccessFormatter  # pylint: disable=import-outside-toplevel
+
+        formatter = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
+        return self._logged(formatter, '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", path, "1.1", status)
+
+    def test_uvicorns_access_line_of_a_refused_url_with_a_storage_key(self):
+        line = self._access_line("/api/export/all-pipelines?include_secrets=true&storage_key=TOPSECRETKEY", 400)
+        self.assertNotIn("TOPSECRETKEY", line)
+        self.assertEqual('127.0.0.1:5000 - "GET /api/export/all-pipelines?include_secrets=true&storage_key=*** '
+                         'HTTP/1.1" 400 Bad Request\n', line)
+
+    def test_uvicorns_access_line_without_a_secret_is_unchanged(self):
+        self.assertEqual('127.0.0.1:5000 - "GET /api/export/all-pipelines HTTP/1.1" 200 OK\n',
+                         self._access_line("/api/export/all-pipelines", 200))
+
+    def test_the_arguments_keep_their_shape(self):
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        self.logger.addHandler(handler)
+        try:
+            self.logger.info("sent %s to %s (%d)", self.SECRET, "host", 3)
+            self.logger.info("sent %(secret)s", {"secret": self.SECRET})
+        finally:
+            self.logger.removeHandler(handler)
+        self.assertEqual(("***", "host", 3), records[0].args)
+        self.assertEqual("sent *** to host (3)", records[0].getMessage())
+        self.assertEqual("sent ***", records[1].getMessage())
+
+    def test_a_secret_across_the_format_and_an_argument_is_hidden_too(self):
+        line = self._logged(logging.Formatter("%(message)s"), "password=%s and %d more", "not-registered", 2)
+        self.assertNotIn("not-registered", line)
+        self.assertIn("password=***", line)
+        line = self._logged(logging.Formatter("%(message)s"), f"the key {self.SECRET} with %s", "an argument")
+        self.assertNotIn(self.SECRET, line)
 
 
 if __name__ == "__main__":

@@ -21,8 +21,12 @@
 """CoreHub as the sealer and opener of the ``enc:v1:`` secrets, for an Automator that has no storage key.
 
 A CoreHub 2.3.2 or later seals secrets for a SUPER_ADMIN (``POST /metadata/secrets/seal``) and opens the sealed
-values it receives on the agent credentials, specific configuration and SMTP PUTs. Whether it does is asked once per
-CoreHub and token, with an empty seal request, which derives no key.
+values it receives on the agent credentials, specific configuration, SMTP and OIDC PUTs. Whether it does is asked once
+per CoreHub and token, with an empty seal request, which derives no key.
+
+Each seal call draws a new salt unless it names one (``salt``, standard Base64 of 16 bytes): the calls of one export
+name the salt of its first answer, so that the whole export has one salt (an import derives at most
+``utils.sealed_secrets.MAX_DERIVATIONS`` keys).
 """
 
 import hashlib
@@ -31,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import commons
 from courier_support import status_of
-from utils.sealed_secrets import is_sealed
+from utils.sealed_secrets import is_sealed, salt_of
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +122,11 @@ def _sealed_value(item: Any, field: str) -> str:
     return value
 
 
-def _seal_call(pairs: List[Tuple[str, str]], token: str, fetch: FetchFn) -> Tuple[List[str], bool]:
-    body = {"values": [{"field": field, "value": text} for field, text in pairs]}
+def _seal_call(pairs: List[Tuple[str, str]], token: str, fetch: FetchFn,
+               salt: Optional[str] = None) -> Tuple[List[str], bool]:
+    body: Dict[str, Any] = {"values": [{"field": field, "value": text} for field, text in pairs]}
+    if salt:
+        body["salt"] = salt
     try:
         answer = fetch(SEAL_PATH, method="POST", token=token, body=body)
     except Exception as error:  # pylint: disable=broad-except
@@ -132,9 +139,11 @@ def _seal_call(pairs: List[Tuple[str, str]], token: str, fetch: FetchFn) -> Tupl
     return sealed, answer.get("defaultStorageKey") is True
 
 
-def seal(pairs: List[Tuple[str, str]], token: str, fetch: Optional[FetchFn] = None) -> Tuple[List[str], bool]:
+def seal(pairs: List[Tuple[str, str]], token: str, fetch: Optional[FetchFn] = None,
+         salt: Optional[str] = None) -> Tuple[List[str], bool]:
     """Each ``(field, clear text)`` of ``pairs`` sealed by CoreHub, in order, and whether CoreHub sealed them with
-    its public default storage key. One call (one key derivation on CoreHub) for every 10 000 values.
+    its public default storage key. One call (one key derivation on CoreHub) for every 10 000 values, each naming
+    ``salt`` (the salt of the export's first sealed value), else the one CoreHub drew for the first call.
 
     Raises SealError when CoreHub does not seal them all.
     """
@@ -142,7 +151,8 @@ def seal(pairs: List[Tuple[str, str]], token: str, fetch: Optional[FetchFn] = No
     sealed: List[str] = []
     default_key = False
     for start in range(0, len(pairs), MAX_VALUES_PER_CALL):
-        values, uses_default_key = _seal_call(pairs[start:start + MAX_VALUES_PER_CALL], token, fetch)
+        values, uses_default_key = _seal_call(pairs[start:start + MAX_VALUES_PER_CALL], token, fetch, salt)
+        salt = salt or salt_of(values[0])
         sealed.extend(values)
         default_key = default_key or uses_default_key
     return sealed, default_key

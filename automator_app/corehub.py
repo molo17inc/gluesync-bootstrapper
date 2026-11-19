@@ -62,6 +62,7 @@ import function_collection
 import import_options
 import ai_settings
 import export_secrets
+import import_plan
 import import_secrets
 import transactions_audit
 from courier_export import export_courier_block
@@ -2817,12 +2818,16 @@ def export_oidc_config(
     skip_verify: Optional[bool],
     include_secrets: bool = False,
     secrets: Optional[SecretWriter] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Export OIDC configuration from CoreHub.
 
     The client secret is asked for only with ``include_secrets`` (CoreHub shows it to a SUPER_ADMIN only) and is
-    written by ``secrets``, the writer of the export (one for this call when None): sealed (field
-    ``oidc.clientSecret``) or blank, which CoreHub reads as "keep the one you have". Never in clear.
+    written by ``secrets``, the writer of the export (one for this call when None, with ``storage_key``, a key given
+    for this export): sealed (field ``oidc.clientSecret``) or blank, which CoreHub reads as "keep the one you have".
+    Never in clear. ``warnings`` (when given) gets what could not be done with it (blank instead of sealed, default
+    key).
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -2832,9 +2837,10 @@ def export_oidc_config(
         params = {"include_secrets": "true"} if include_secrets else None
         response = fetch_core_hub("/oidc/configuration", token=token, params=params)
         if isinstance(response, dict):
-            writer = secrets or secret_writer_for_export(token, include_secrets, fetch=fetch_core_hub)
+            writer = secrets or secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
             batch = writer.batch()
             configs["oidc_configuration"] = batch.resolve(export_secrets.write_oidc_client_secret(response, batch))
+            _pass_on_warnings(warnings, writer.warnings)
         else:
             configs["oidc_configuration"] = {"value": response}
     except Exception as exc:  # pylint: disable=broad-except
@@ -3174,10 +3180,12 @@ def import_smtp_settings(
     return {"status": "restored"}
 
 
-def _sealed_import(token: Optional[str], storage_key: Optional[str] = None) -> import_secrets.SealedImport:
+def _sealed_import(token: Optional[str], storage_key: Optional[str] = None,
+                   registry: Any = None) -> import_secrets.SealedImport:
     """How a restore with no import job of its own treats sealed secrets: opened with ``storage_key`` (one given for
-    this restore; never the key configured on the Automator), else left to CoreHub."""
-    return import_secrets.SealedImport(token, storage_key=storage_key, fetch=fetch_core_hub)
+    this restore; never the key configured on the Automator), else left to CoreHub. ``registry``
+    (``import_plan.SECRETS``) hides the key and what opens from the logs until the caller discards it."""
+    return import_secrets.SealedImport(token, storage_key=storage_key, fetch=fetch_core_hub, registry=registry)
 
 
 def _put_smtp_settings(payload: Any, token: str) -> None:
@@ -4148,6 +4156,7 @@ def import_full_corehub_backup(
     chronos_token: Optional[str] = None,
     ai_settings_passphrase: Optional[str] = None,
     storage_key: Optional[str] = None,
+    sealed: Optional[import_secrets.SealedImport] = None,
 ) -> Dict[str, Any]:
     """Restore a complete CoreHub backup from a ZIP archive.
 
@@ -4155,7 +4164,10 @@ def import_full_corehub_backup(
     existing import-all logic (agents-config + per-pipeline YAMLs + UDFs).
     AI settings come last, once the users they belong to exist.
     ``storage_key``: the storage key of the CoreHub that made the backup, given
-    for this restore, to open its sealed SMTP password (see import_secrets).
+    for this restore, to open its sealed SMTP password and OIDC client secret
+    (see import_secrets). ``sealed``: the sealed secrets of this restore, which
+    the caller hides from the logs; when None, one of its own, hidden from the
+    logs until the restore ends.
     """
     import tempfile
     import shutil
@@ -4163,6 +4175,11 @@ def import_full_corehub_backup(
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     results: Dict[str, Any] = {}
+    # The sealed SMTP password and OIDC client secret: opened with the storage key, else passed to a CoreHub that opens
+    # them (its SMTP and OIDC PUTs do). What opens is hidden from the logs.
+    own_sealed = sealed is None
+    if sealed is None:
+        sealed = _sealed_import(token, storage_key, registry=import_plan.SECRETS)
 
     # Extract ZIP contents to a temporary directory
     extract_dir = Path(tempfile.gettempdir()) / f"corehub_restore_{int(time.time())}"
@@ -4177,9 +4194,6 @@ def import_full_corehub_backup(
             "use_ssl": use_ssl,
             "skip_verify": skip_verify,
         }
-        # The sealed SMTP password and OIDC client secret: opened with the storage key, else (the SMTP password) by
-        # a CoreHub that opens it.
-        sealed = _sealed_import(token, storage_key)
         # (result key, backup file, restore function), restored in this order.
         sections = (
             ("global_configs", _GLOBAL_CONFIGS_BACKUP_FILE,
@@ -4216,6 +4230,8 @@ def import_full_corehub_backup(
         results["ai_settings"] = _restore_ai_settings_file(extract_dir, token, ai_settings_passphrase)
 
     finally:
+        if own_sealed:
+            import_plan.SECRETS.discard(sealed)
         shutil.rmtree(extract_dir, ignore_errors=True)
 
     return results

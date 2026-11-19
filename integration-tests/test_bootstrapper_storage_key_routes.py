@@ -10,12 +10,15 @@
   the MCP token file, and hidden from the logs while the request uses it (and only then).
 """
 
+import asyncio
+import io
 import json
 import logging
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,6 +33,7 @@ for path in (PROJECT_ROOT, TESTS_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from fastapi import UploadFile  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import export_secrets  # noqa: E402
@@ -57,6 +61,7 @@ EXPORTS = {
     "/api/export/all-pipelines": ("export_all_pipelines_yaml", b"PK"),
     "/api/export/full-backup": ("export_full_corehub_backup", b"PK"),
     "/api/export/smtp": ("export_smtp_settings", {"smtp": {"password": "*******"}}),
+    "/api/export/oidc": ("export_oidc_config", {"oidc_configuration": {"clientSecret": ""}}),
 }
 
 
@@ -167,6 +172,22 @@ class ExportRouteTests(_RouteCase):
                 self.assertEqual(401, response.status_code)
                 self.assertNotEchoed(response)
 
+    def test_a_failed_export_is_logged_while_the_key_is_still_hidden(self):
+        previous = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previous)
+        for path, (name, _) in EXPORTS.items():
+            with self.subTest(path=path):
+                failure = RuntimeError(f"Core Hub is down while sealing with {KEY}")
+                with mock.patch.object(corehub, name, side_effect=failure), \
+                        self.assertLogs(app.logger.name, level=logging.ERROR) as logs:
+                    response = self.client.post(path, json={"include_secrets": True, "storage_key": KEY})
+                self.assertEqual(500, response.status_code)
+                logged = "\n".join(logs.output)
+                self.assertIn("Core Hub is down while sealing with ***", logged)
+                self.assertNotIn(KEY, logged)
+                self.assertFalse(_hidden_from_logs(KEY), "released when the request ends")
+
     def test_a_failed_export_does_not_quote_the_key_and_releases_it(self):
         with mock.patch.object(corehub, "export_all_pipelines_yaml", side_effect=RuntimeError("Core Hub is down")):
             response = self.client.post("/api/export/all-pipelines", json={"include_secrets": True, "storage_key": KEY})
@@ -210,8 +231,9 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
         response = self._post("/api/export/pipeline/pipe/full", storage_key=KEY)
 
         self.assertEqual(200, response.status_code, response.text)
-        # Only the two values of the fixtures Core Hub did not show are masked, and the page is told.
-        self.assertEqual([export_secrets.withheld_warning(2)], _warnings_of(response))
+        # Only the two values of the fixtures Core Hub did not show are masked, and the page is told; and that the
+        # values open only with the key given.
+        self.assertEqual([export_secrets.GIVEN_KEY_NOTE, export_secrets.withheld_warning(2)], _warnings_of(response))
         self.assertNotEchoed(response)
         password = self.agents_of(_zip_texts(response.content))["src-agent"]["hostCredentials"]["password"]
         self.assertTrue(is_sealed(password))
@@ -223,8 +245,30 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
         response = self._post("/api/export/smtp", storage_key=DEFAULT_STORAGE_KEY)
 
         self.assertEqual(200, response.status_code, response.text)
-        self.assertEqual([export_secrets.DEFAULT_KEY_WARNING], _warnings_of(response))
+        self.assertEqual([export_secrets.DEFAULT_KEY_WARNING, export_secrets.GIVEN_KEY_NOTE], _warnings_of(response))
         self.assertTrue(is_sealed(response.json()["smtp"]["password"]))
+
+    @unittest.skipUnless(sealed_secrets.crypto_available(), "needs the cryptography package")
+    def test_the_oidc_export_seals_the_client_secret_with_the_key_in_the_body(self):
+        response = self._post("/api/export/oidc", storage_key=KEY)
+
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertNotEchoed(response)
+        secret = response.json()["oidc_configuration"]["clientSecret"]
+        self.assertTrue(is_sealed(secret))
+        self.assertEqual("oidc-secret-13", Opener(KEY).open(secret, "oidc.clientSecret"))
+        self.assertEqual([{"include_secrets": "true"}], self.hub.oidc_params)
+
+    def test_the_oidc_export_without_a_key_or_without_secrets(self):
+        masked = self.client.get("/api/export/oidc?include_secrets=true")
+        self.assertEqual(200, masked.status_code, masked.text)
+        self.assertEqual("", masked.json()["oidc_configuration"]["clientSecret"], "blank: Core Hub keeps its own")
+        self.assertIn("the Automator has no storage key", _warnings_of(masked)[0])
+        plain = self.client.get("/api/export/oidc")
+        self.assertEqual(200, plain.status_code, plain.text)
+        self.assertEqual("", plain.json()["oidc_configuration"]["clientSecret"])
+        self.assertEqual([], _warnings_of(plain))
+        self.assertEqual([{"include_secrets": "true"}, None], self.hub.oidc_params, "asked for only with secrets")
 
     def test_the_entities_export_warns_too(self):
         response = self._post("/api/export/pipeline/pipe")
@@ -340,6 +384,50 @@ class ImportRouteTests(_ArchiveCase):
         self.assertEqual("smtp-pass-9", self.hub.puts["/global-config/smtp"][0]["password"])
         self.assertKeptNowhere(response)
 
+    def _full_backup_with_sealed_smtp_and_oidc(self):
+        """A full backup whose SMTP password and OIDC client secret are sealed with KEY; and what is hidden from the
+        logs at each PUT, by path: (the SMTP password, the client secret)."""
+        sealer = sealed_secrets.Sealer(KEY, iterations=sealed_secrets.MIN_ITERATIONS)
+        hidden = {}
+        recording = self.hub._put
+
+        def put(path, body):
+            hidden[path] = (_hidden_from_logs("smtp-pass-9"), _hidden_from_logs("oidc-secret-13"))
+            return recording(path, body)
+
+        self.hub._put = put
+        import zipfile  # pylint: disable=import-outside-toplevel
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("smtp.yaml", yaml.safe_dump({"smtp": {
+                "smtpServer": "smtp.example.com", "password": sealer.seal("smtp-pass-9", "smtp.password")}}))
+            zip_file.writestr("oidc.yaml", yaml.safe_dump({"oidc_configuration": {
+                "enabled": True, "clientId": "gluesync",
+                "clientSecret": sealer.seal("oidc-secret-13", "oidc.clientSecret")}}))
+        return archive.getvalue(), hidden
+
+    def test_a_restore_without_the_sealed_secrets_of_its_caller_hides_what_it_opens_too(self):
+        contents, hidden = self._full_backup_with_sealed_smtp_and_oidc()
+        corehub.import_full_corehub_backup(token=state.token, base_url="http://hub", use_ssl=False,
+                                           skip_verify=False, zip_bytes=contents, storage_key=KEY)
+        self.assertEqual((True, True), hidden["/oidc/configuration"])
+        self.assertFalse(_hidden_from_logs("smtp-pass-9") or _hidden_from_logs(KEY), "released when it ends")
+
+    def test_the_full_backup_restore_hides_the_secrets_it_opens_while_it_runs(self):
+        contents, hidden = self._full_backup_with_sealed_smtp_and_oidc()
+        files = {"file": ("full.zip", contents, "application/zip")}
+        response = self.client.post("/api/import/full-backup", files=files, data={"storageKey": KEY})
+
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("smtp-pass-9", self.hub.puts["/global-config/smtp"][0]["password"])
+        self.assertEqual("oidc-secret-13", self.hub.puts["/oidc/configuration"][0]["clientSecret"])
+        self.assertTrue(hidden["/global-config/smtp"][0], "the SMTP password is hidden from the logs once opened")
+        self.assertEqual((True, True), hidden["/oidc/configuration"], "and so is the OIDC client secret")
+        self.assertFalse(_hidden_from_logs("smtp-pass-9") or _hidden_from_logs("oidc-secret-13"),
+                         "released when the restore ends")
+        self.assertKeptNowhere(response)
+
     def test_the_oidc_restore_opens_the_client_secret_with_the_key_in_the_body(self):
         sealer = sealed_secrets.Sealer(KEY, iterations=sealed_secrets.MIN_ITERATIONS)
         oidc = yaml.safe_dump({"oidc_configuration": {
@@ -357,6 +445,36 @@ class ImportRouteTests(_ArchiveCase):
         self.assertKeptNowhere(without_key, response)
 
 
+class OffTheEventLoopTests(unittest.TestCase):
+    """The routes that open sealed values derive keys, up to MAX_DERIVATIONS of them at up to 2 000 000 iterations
+    each for a crafted backup: they do that work in a worker thread, never on the event loop, where it would stall
+    every other request of the Automator meanwhile."""
+
+    def _threads_of(self, route, owner, name, returned, upload=b"PK"):
+        """The threads ``owner.name`` (the synchronous work of ``route``) ran in, when the route is awaited."""
+        threads = []
+
+        def record(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return returned
+
+        with mock.patch.object(app, "_require_session"), mock.patch.object(owner, name, side_effect=record):
+            asyncio.run(route(file=UploadFile(io.BytesIO(upload), filename="backup"), storage_key=KEY))
+        return threads
+
+    def test_validate_all_and_the_full_backup_and_oidc_restores(self):
+        cases = (
+            (app.validate_all, app, "_validate_archive", app.ApiMessage(message="ok"), b"PK"),
+            (app.import_full_backup, corehub, "import_full_corehub_backup", {}, b"PK"),
+            (app.import_oidc, corehub, "import_oidc_config", {}, b"oidc_configuration: {}\n"),
+        )
+        for route, owner, name, returned, upload in cases:
+            with self.subTest(route=route.__name__):
+                threads = self._threads_of(route, owner, name, returned, upload)
+                self.assertEqual(1, len(threads))
+                self.assertNotEqual(threading.get_ident(), threads[0], "run on the event loop's thread")
+
+
 class NeverShownTests(unittest.TestCase):
     def test_the_request_models_never_show_the_key(self):
         for request in (app.ExportRequest(include_secrets=True, storage_key=KEY),
@@ -364,6 +482,11 @@ class NeverShownTests(unittest.TestCase):
                         app.ImportPreviewRequest(uploadId="u", storageKey=KEY)):
             for text in (repr(request), str(request), f"{request!r}"):
                 self.assertNotIn(KEY, text)
+
+    def test_a_key_with_whitespace_around_it_is_hidden_without_it(self):
+        with app._storage_key_hidden(f" {KEY}\n"):
+            self.assertTrue(_hidden_from_logs(KEY), "the key is used without the whitespace")
+        self.assertFalse(_hidden_from_logs(KEY))
 
     def test_the_log_redaction_knows_the_key_by_name(self):
         for line in (f"storageKey={KEY}", f'{{"storage_key": "{KEY}"}}', f"storage_key: '{KEY}'"):

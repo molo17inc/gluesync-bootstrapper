@@ -44,9 +44,11 @@ DEFAULT_ITERATIONS = 600_000
 MIN_ITERATIONS = 100_000
 # A value names its own iteration count: the cap keeps one import from holding a CPU for minutes.
 MAX_ITERATIONS = 2_000_000
-# And its own salt: an Opener derives at most this many keys, so one crafted backup cannot make it derive without end.
-# An honest backup has one salt per export, or about one per file of an Export All that CoreHub sealed.
-MAX_DERIVATIONS = 1000
+# And its own salt: an Opener derives at most this many keys, so one crafted backup cannot make it derive without end
+# (16 at MAX_ITERATIONS is seconds of CPU, not minutes). An honest backup has one salt: an export seals every value
+# with one salt, the Automator's Sealer as CoreHub, whose seal calls of one export all name the salt of the first
+# answer (see export_secrets). CoreHub caps the salts of one request at 16 as well.
+MAX_DERIVATIONS = 16
 
 _SEPARATOR = ":"
 _SEALED_PARTS = 4
@@ -196,6 +198,20 @@ class Opener:
             )
         key = self._keys[cache_key] = self._cipher(_derive_key(self._storage_key, salt, rounds))
         return key
+
+
+def salt_of(sealed: Any) -> Optional[str]:
+    """The salt of a sealed value as it is written (standard Base64 of 16 bytes); None when it has no valid one."""
+    if not is_sealed(sealed):
+        return None
+    parts = sealed[len(PREFIX):].split(_SEPARATOR)
+    if len(parts) != _SEALED_PARTS:
+        return None
+    try:
+        salt = base64.b64decode(parts[1], validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return parts[1] if len(salt) == _SALT_BYTES else None
 
 
 def _decode(text: str, field: str) -> bytes:
