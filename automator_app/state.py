@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import uuid
 from dataclasses import dataclass, field
@@ -30,12 +32,14 @@ from threading import Lock
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from commons import (
+    core_hub_job,
+    current_core_hub_token,
     make_password_login_refresh,
     register_token_refresh,
     clear_token_refresh,
     reset_refreshed_token,
 )
-from typing import Dict, List, Optional, Any
+from typing import Callable, Dict, Iterator, List, Optional, Any
 
 
 @dataclass
@@ -94,6 +98,20 @@ def make_log_entry(
 
 
 
+@dataclass(frozen=True)
+class _JobSession:
+    """The session a job started with (see AutomatorState.session_job)."""
+    token: Optional[str]
+    chronos_token: Optional[str]
+    base_url: Optional[str]
+    use_ssl: Optional[bool]
+    skip_verify: Optional[bool]
+
+
+_JOB_SESSION: contextvars.ContextVar[Optional[_JobSession]] = contextvars.ContextVar("automator_job_session",
+                                                                                     default=None)
+
+
 class AutomatorState:
     """In-memory state shared across API handlers."""
 
@@ -113,6 +131,10 @@ class AutomatorState:
         self._duplicate_in_progress: bool = False
         self._duplicate_cancel_requested: bool = False
         self._corehub_overview: Optional[Dict[str, Any]] = None
+        # Which session this is: every login and logout starts another (see _install_token_refresh_locked).
+        self._session_generation = 0
+        # The 401 re-login of this session (see _install_token_refresh_locked), for the jobs it starts.
+        self._refresh_fn: Optional[Callable[[], Optional[str]]] = None
 
     def _try_get_sdk_token(
         self,
@@ -203,6 +225,7 @@ class AutomatorState:
         password: Optional[str] = None,
     ) -> None:
         with self._lock:
+            self._session_generation += 1
             self._token = token
             self._base_url = base_url
             self._use_ssl = use_ssl
@@ -218,11 +241,13 @@ class AutomatorState:
 
     def clear_auth(self) -> None:
         with self._lock:
+            self._session_generation += 1
             self._token = None
             self._chronos_token = None
             self._username = None
             self._password = None
             self._corehub_overview = None
+            self._refresh_fn = None
             # Remove token file
             self._remove_token_file()
             clear_token_refresh()
@@ -231,7 +256,9 @@ class AutomatorState:
         """Register mid-run 401 re-login using the in-memory session password (G11)."""
         username = self._username or "admin"
         password = self._password
+        generation = self._session_generation
         if not password:
+            self._refresh_fn = None
             clear_token_refresh()
             return
 
@@ -239,17 +266,54 @@ class AutomatorState:
             new_token = make_password_login_refresh(
                 username=username, passwords=[password]
             )()
-            if new_token:
-                self._token = new_token
-                # Keep MCP token file in sync for stdio tools.
-                if self._base_url:
-                    self._write_token_file(
-                        new_token, self._base_url, self._use_ssl, self._skip_verify
-                    )
+            if not new_token:
+                return new_token
+            with self._lock:
+                # A job keeps the re-login of the session that started it (session_job): when another login or a
+                # logout has replaced that session meanwhile, the new token is the job's only, never the next
+                # session's. Compared and set under the lock that login and logout take.
+                if self._session_generation == generation:
+                    self._token = new_token
+                    # Keep MCP token file in sync for stdio tools.
+                    if self._base_url:
+                        self._write_token_file(
+                            new_token, self._base_url, self._use_ssl, self._skip_verify
+                        )
             return new_token
 
+        self._refresh_fn = _refresh
         register_token_refresh(_refresh)
         reset_refreshed_token()
+
+    @contextlib.contextmanager
+    def session_job(self) -> Iterator[None]:
+        """Pin the session, as it is now, for a job that runs in a worker thread.
+
+        A job (a restore, an import, a validation, a preview, an entity run, and any other route that runs in a
+        worker thread: the full backup export of POST /api/export/full-backup, the AI settings export, the GS1
+        conversion and save) runs in a worker thread while the event loop keeps serving, logins and logouts included,
+        and the login takes any Core Hub. Within this scope, and in
+        the worker thread it awaits with ``run_in_threadpool`` (which runs in a copy of this context), ``token``,
+        ``chronos_token``, ``base_url``, ``use_ssl`` and ``skip_verify`` are those of the session that started the
+        job (``token`` as the job's own 401 re-login refreshed it), and the Core Hub client is pinned with them
+        (commons.core_hub_job), the session's re-login included. So a login meanwhile is the next session's only:
+        the job never sends its requests, the secrets it opened or its session's password to another Core Hub, nor
+        another session's token to its own. Outside such a scope nothing changes. A scope within a scope keeps the
+        outer pin.
+        """
+        if _JOB_SESSION.get() is not None:
+            yield
+            return
+        with self._lock:
+            session = _JobSession(self._token, self._chronos_token, self._base_url, self._use_ssl, self._skip_verify)
+            refresh = self._refresh_fn
+        with core_hub_job(session.base_url, use_ssl=session.use_ssl, skip_verify=session.skip_verify,
+                          refresh=refresh):
+            reset = _JOB_SESSION.set(session)
+            try:
+                yield
+            finally:
+                _JOB_SESSION.reset(reset)
 
     # Upload management --------------------------------------------------
     def register_upload(self, file_path: Path, name: str) -> str:
@@ -387,28 +451,44 @@ class AutomatorState:
             }
 
     # Accessors ----------------------------------------------------------
+    # Within a job (see session_job) the session the job started with, else the current one.
     @property
     def token(self) -> Optional[str]:
+        session = _JOB_SESSION.get()
+        if session is not None:
+            return current_core_hub_token(session.token)
         with self._lock:
             return self._token
 
     @property
     def chronos_token(self) -> Optional[str]:
+        session = _JOB_SESSION.get()
+        if session is not None:
+            return session.chronos_token or self.token
         with self._lock:
             return self._chronos_token or self._token
 
     @property
     def base_url(self) -> Optional[str]:
+        session = _JOB_SESSION.get()
+        if session is not None:
+            return session.base_url
         with self._lock:
             return self._base_url
 
     @property
     def use_ssl(self) -> Optional[bool]:
+        session = _JOB_SESSION.get()
+        if session is not None:
+            return session.use_ssl
         with self._lock:
             return self._use_ssl
 
     @property
     def skip_verify(self) -> Optional[bool]:
+        session = _JOB_SESSION.get()
+        if session is not None:
+            return session.skip_verify
         with self._lock:
             return self._skip_verify
 

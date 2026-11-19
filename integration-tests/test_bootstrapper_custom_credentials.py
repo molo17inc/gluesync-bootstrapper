@@ -16,7 +16,6 @@ Covers:
 
 import io
 import logging
-import os
 import sys
 import unittest
 import zipfile
@@ -147,7 +146,7 @@ class BackupCustomCredentialsTests(unittest.TestCase):
                 for secret in ("idp-secret", "u2m-secret", "ol-secret"):
                     self.assertNotIn(secret, text)
                 if include_secrets:
-                    # Sealed with the storage key (Core Hub cannot seal here): they open back where they were written
+                    # Sealed with the storage key given for the export: they open back where they were written
                     self.assertEqual([], open_sealed(custom, "customHostCredentials", Opener(STORAGE_KEY)))
                     self.assertEqual(custom, DATABRICKS_CUSTOM)
                 else:
@@ -159,8 +158,7 @@ class BackupCustomCredentialsTests(unittest.TestCase):
     def _full_backup(agents, include_secrets):
         import automator_app.corehub as corehub
 
-        with mock.patch.dict(os.environ, {"GLUESYNC_STORAGE_KEY": STORAGE_KEY}), \
-             mock.patch.object(corehub, "fetch_pipeline_entities", return_value=[]), \
+        with mock.patch.object(corehub, "fetch_pipeline_entities", return_value=[]), \
              mock.patch.object(corehub, "build_entities_maps", return_value={}), \
              mock.patch.object(corehub, "fetch_groups_map", return_value=({}, {}, {})), \
              mock.patch.object(corehub, "fetch_pipeline_jobs", return_value=[]), \
@@ -171,7 +169,7 @@ class BackupCustomCredentialsTests(unittest.TestCase):
              mock.patch.object(corehub, "fetch_core_hub", return_value={"pipelineId": "pipe", "name": "P"}):
             return corehub.export_pipeline_full_backup(
                 token="tok", base_url="http://test", pipeline_id="pipe",
-                use_ssl=False, skip_verify=False, include_secrets=include_secrets,
+                use_ssl=False, skip_verify=False, include_secrets=include_secrets, storage_key=STORAGE_KEY,
             )
 
     @staticmethod

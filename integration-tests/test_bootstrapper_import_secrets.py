@@ -214,7 +214,9 @@ def _isolated_key_sources(test, **environment):
     test.addCleanup(patcher.stop)
     for name in KEY_SOURCES:
         os.environ.pop(name, None)
-    os.environ[storage_key.BOOTSTRAP_FILE_ENV] = os.path.join(tempfile.mkdtemp(), "missing.json")
+    directory = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, directory, True)
+    os.environ[storage_key.BOOTSTRAP_FILE_ENV] = os.path.join(directory, "missing.json")
     os.environ.update(environment)
 
 
@@ -290,7 +292,7 @@ class SettleTests(_Case):
                 self.assertEqual("U2M", entry["customHostCredentials"]["authMode"])
                 self.assertEqual(sorted(CLEAR), sorted(sealed.not_opened(entry)))
                 self.assertIn(why, sealed.why_not_opened())
-                self.assertIn("the Automator has no storage key", sealed.summary())
+                self.assertIn("no storage key was given with the import", sealed.summary())
 
     def test_a_value_sealed_with_another_key_goes_to_core_hub_or_counts_as_masked(self):
         other = Sealer(OTHER_KEY, iterations=MIN_ITERATIONS)
@@ -398,10 +400,27 @@ class KeyChoiceTests(_Case):
                         sealed.open_agents([entry])
                         self.assertNotEqual("tgt-pass", entry["hostCredentials"]["password"])
                         self.assertNotEqual(import_secrets.OPENED, sealed.outcome(entry, "hostCredentials.password"))
-                        self.assertIn("no storage key was given with the import (a key configured on the "
-                                      "Automator is used only by the headless importer: give the key with the "
-                                      "import)", sealed.why_not_opened())
+                        self.assertIn(import_secrets.NO_KEY_GIVEN, sealed.why_not_opened())
                         self.assertNotIn(where, sealed.why_not_opened(), "where the key is is not told")
+                        self.assertNotIn("configured", sealed.why_not_opened(), "nor whether there is one")
+
+    def test_the_reason_nothing_opened_does_not_tell_whether_a_key_is_configured(self):
+        """Anyone who can sign in to the Automator (to a Core Hub of their own) reads the reason: it is the same with
+        a key configured on the Automator (in the variable or in the file) as without one, which opens nothing
+        there either."""
+        reasons = set()
+        for source in (None, "env", "file"):
+            with self.subTest(source=source):
+                corehub_seal.reset_seal_support_cache()
+                _isolated_key_sources(self)
+                if source:
+                    self._configure_key(source=source)
+                entry = _sealed(_target_agent())
+                sealed = self._settled([entry], FakeHub(opens="missing"))
+                reasons.add(sealed.why_not_opened())
+                reasons.add(sealed.summary())
+        self.assertEqual(2, len(reasons), reasons)
+        self.assertTrue(all(import_secrets.NO_KEY_GIVEN in reason for reason in reasons))
 
     def test_a_key_given_with_whitespace_around_it_opens_and_is_hidden_without_it(self):
         registry = import_plan.SecretRegistry()
@@ -719,7 +738,7 @@ class SmtpTests(_Case):
                     hub = FakeHub(opens="missing")
                     result = self._restore(function, sealed, hub)
                     self.assertEqual([""], [put["password"] for put in hub.puts[SMTP]])
-                    self.assertIn("is used only by the headless importer", result["warning"])
+                    self.assertIn(import_secrets.NO_KEY_GIVEN, result["warning"])
                     self.assertNotIn("smtp-pass-9", repr(hub.puts))
 
     def test_a_sealed_password_core_hub_refuses_costs_only_the_password(self):
@@ -850,8 +869,8 @@ class AnalysisTests(_ArchiveCase):
         cases = (
             ("key", "seals", "from backup (sealed, opened with the storage key)"),
             (None, "seals", "from backup (sealed, Core Hub opens it)"),
-            (None, "missing", "missing (sealed in the backup, not opened: the Automator has no storage key, and "
-                              "this Core Hub cannot open them (it needs Gluesync 2.3.2 or later))"),
+            (None, "missing", "missing (sealed in the backup, not opened: no storage key was given with the import, "
+                              "and this Core Hub cannot open them (it needs Gluesync 2.3.2 or later))"),
         )
         for key, opens, expected in cases:
             with self.subTest(expected=expected):
@@ -904,6 +923,36 @@ class AnalysisTests(_ArchiveCase):
         self.assertIn("(sealed, not opened)", raised.exception.detail)
         result = app._validate_archive(contents, STORAGE_KEY)
         self.assertIn("7 opened with the storage key", result.message)
+
+    def test_each_validation_reads_its_yamls_from_a_folder_of_its_own_and_removes_it(self):
+        """Validations run in worker threads while the event loop prunes the stale folders of the workspace: a folder
+        shared by every validation could be removed between a validation's write and its read (a false "no schemas
+        found"), and the YAMLs validated piled up in it."""
+        hub = FakeHub(opens="missing")
+        for patcher in self._patches(hub):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, True)
+        read = []
+        real = app.extract_all_schemas_from_yaml
+
+        def extract(path):
+            read.append(Path(path).parent)
+            return real(path)
+
+        contents = _archive([_sealed(_source_agent()), _target_agent()])
+        with mock.patch.dict(os.environ, {"GLUESYNC_AUTOMATOR_WORKDIR": workspace}), \
+                mock.patch.object(app, "extract_all_schemas_from_yaml", side_effect=extract):
+            for _ in range(2):
+                self.assertIn("7 opened with the storage key", app._validate_archive(contents, STORAGE_KEY).message)
+            root = app.get_workspace_root()
+        self.assertEqual(2, len(read))
+        self.assertNotEqual(read[0], read[1], "one folder per validation")
+        for folder in read:
+            self.assertEqual(root, folder.parent)
+            self.assertNotEqual("validate", folder.name, "not the folder every validation shares")
+        self.assertEqual([], list(root.iterdir()), "each validation removes its folder")
 
     def test_the_routes_take_the_storage_key_in_the_body(self):
         from fastapi.testclient import TestClient
@@ -962,7 +1011,8 @@ class WebRoutesNeverOpenWithTheConfiguredKeyTests(_ArchiveCase):
                         self.assertFalse([secret for secret in self.CLEAR_SECRETS if secret in sent], sent)
 
     def assertNotOpenedBecauseOfTheHeadlessImporter(self, text, where):
-        self.assertIn("a key configured on the Automator is used only by the headless importer", text)
+        self.assertIn(import_secrets.NO_KEY_GIVEN, text)
+        self.assertNotIn("configured on the Automator", text, "a web user is not told whether a key is configured")
         self.assertNotIn(f"Automator, {where}", text, "a web user is not told where the key is configured")
         if where != storage_key.STORAGE_KEY_ENV:  # the variable's name is in the how-to of every message, a path not
             self.assertNotIn(where, text, "a web user is not told where the key is configured")

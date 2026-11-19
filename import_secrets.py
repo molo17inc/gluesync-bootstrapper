@@ -60,7 +60,7 @@ from utils.sealed_secrets import (
     sealed_values,
     write_secrets,
 )
-from utils.storage_key import StorageKey, configured_storage_key, given_storage_key
+from utils.storage_key import StorageKey, given_storage_key
 
 # The maps of an agent entry whose sealed values CoreHub opens on the credentials and specific configuration PUTs.
 AGENT_SECTIONS = (HOST_CREDENTIALS, CUSTOM_CREDENTIALS, SPECIFIC_CONFIGURATION)
@@ -75,16 +75,18 @@ _OUTCOMES = (OPENED, PASSED, NOT_OPENED)
 
 # CoreHub was not asked whether it opens sealed secrets: there is no session (an offline analysis of a backup).
 _NOT_ASKED = "not-asked"
-# Whether a key is configured on the Automator was not looked up yet (it is, only to say why nothing opened).
-_NOT_LOOKED_FOR = object()
+# Why a sealed value did not open here when no key was given for the job: the same whether a key is configured on
+# the Automator or not (it opens nothing in the web UI or the API; the headless importer gives it for its job).
+NO_KEY_GIVEN = "no storage key was given with the import"
 
 # What CoreHub takes as "keep the SMTP password you have": its SMTP configuration requires the field, so a PUT that
 # leaves it out is refused whole, and a blank one keeps the stored password.
 SMTP_KEEP_STORED_PASSWORD = ""
 
-_HOW_TO_GIVE_KEY = ("give the storage key of the Core Hub that made the backup with the import (the headless "
-                    "importer, automator_app.import_backup, also takes it from --storage-key-env, GLUESYNC_STORAGE_KEY "
-                    "or the storageKey of bootstrap-core-hub.json)")
+_HOW_TO_GIVE_KEY = ("give the storage key the backup was sealed with (the key typed for its export, else the one of "
+                    "the Core Hub that exported it) with the import (the headless importer, "
+                    "automator_app.import_backup, also takes it from --storage-key-env, GLUESYNC_STORAGE_KEY or the "
+                    "storageKey of bootstrap-core-hub.json)")
 HOW_TO_OPEN = f"{_HOW_TO_GIVE_KEY}, or import into a Core Hub 2.3.2 or later signed in as a SUPER_ADMIN"
 _HOW_TO_GIVE_PASSWORD = ("give the password in the Customize step, agent_passwords, passwordRef or "
                          "GS_IMPORT_AGENT_PASSWORD_<TAG>")
@@ -212,10 +214,8 @@ class SealedImport:
         self._registry = registry
         self._given = given_storage_key(storage_key)
         self._crypto = sealed_secrets.crypto_available()
-        # The opener of the given key, made when a value is first tried; whether a key is configured, looked up only
-        # to say why nothing opened (neither its text nor where it is is kept here).
+        # The opener of the given key, made when a value is first tried.
         self._opener: Optional[Opener] = None
-        self._configured: Any = _NOT_LOOKED_FOR
         self._support: Optional[str] = None
         self._opened: List[str] = []
         self._agents: Dict[AgentRef, Dict[str, List[str]]] = {}
@@ -257,22 +257,11 @@ class SealedImport:
             self._support = corehub_seal.seal_support(self._token, fetch=self._fetch) if self._token else _NOT_ASKED
         return self._support == corehub_seal.SEALS
 
-    def _has_configured_key(self) -> bool:
-        """Whether a key is configured on the Automator, for a message only: it opens nothing here."""
-        if self._configured is _NOT_LOOKED_FOR:
-            self._configured = configured_storage_key() is not None
-        return bool(self._configured)
-
-    def _no_key_reason(self) -> str:
-        if not self._has_configured_key():
-            return "the Automator has no storage key"
-        # Never where the key is configured: anyone who can reach the Automator reads this message.
-        return ("no storage key was given with the import (a key configured on the Automator is used only by the "
-                "headless importer: give the key with the import)")
-
     def _local_reason(self) -> str:
         if self._given is None:
-            return self._no_key_reason()
+            # The same whether a key is configured on the Automator or not: it opens nothing here, and anyone who
+            # can reach the Automator reads this message (the headless importer gives the configured key itself).
+            return NO_KEY_GIVEN
         if not self._crypto:
             return "this build of the Automator cannot open sealed secrets (the 'cryptography' package is missing)"
         return (f"they do not open with the storage key from {self._given.source} (the key of another Core Hub, or "
@@ -435,7 +424,8 @@ def smtp_payload(payload: Dict[str, Any], sealed: SealedImport) -> Tuple[Dict[st
 def oidc_payload(payload: Dict[str, Any], sealed: Optional[SealedImport]) -> Tuple[Dict[str, Any], Optional[str]]:
     """The OIDC configuration to send CoreHub, and a warning when its client secret is not restored.
 
-    A client secret the export left out (blank, masked) is sent blank: CoreHub keeps the one it has. A sealed one is
+    A client secret the export left out (blank, masked) is sent blank: CoreHub keeps the one it has while its OIDC is
+    enabled (a disabled configuration loses it, as CoreHub stores the blank one). A sealed one is
     opened here, or sent as it is to a CoreHub that opens it, or else sent blank as well, with the warning.
     """
     written = dict(payload)
@@ -454,7 +444,8 @@ def oidc_payload(payload: Dict[str, Any], sealed: Optional[SealedImport]) -> Tup
     written["clientSecret"] = ""
     why = sealed.why_not_opened() if sealed is not None else "no storage key was tried"
     return written, (f"The OIDC client secret ({OIDC_CLIENT_SECRET_FIELD}) is sealed and was not opened ({why}): it "
-                     "was not restored, Core Hub keeps the client secret it has (a Core Hub without one refuses the "
+                     "was not restored, Core Hub keeps the client secret it has while its OIDC is enabled (a disabled one loses it, "
+                     "one without a client secret refuses the "
                      f"configuration). To restore it, {HOW_TO_OPEN}, or enter it in Core Hub.")
 
 

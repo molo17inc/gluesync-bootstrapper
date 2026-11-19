@@ -74,6 +74,7 @@ import transactions_audit
 from .corehub import PipelineInMaintenanceError
 from .state import state
 from .version import get_version
+from utils.storage_key import strip_key
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,17 @@ def _exclusive_import():
         yield
     finally:
         _IMPORT_LOCK.release()
+
+
+async def _session_job(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run a job of the session (a restore, an import, a validation, a preview) in a worker thread, so that the event
+    loop keeps serving meanwhile, with the session pinned (AutomatorState.session_job): its token, its Core Hub and
+    its 401 re-login. A login or a logout while the job runs is the next session's only: every request of the job,
+    the secrets it opens included, goes to the Core Hub it started with, with that session's token, and the job's
+    re-login sends that session's password to that Core Hub only. The worker runs in a copy of this context, which
+    holds the pin."""
+    with state.session_job():
+        return await run_in_threadpool(func, *args, **kwargs)
 
 
 # One ZipFile per backup-import/preview job (I9): avoid re-parsing BytesIO(contents) per stage.
@@ -527,10 +539,11 @@ class ExportRequest(BaseModel):
     include_secrets: bool = False
     # Kept in memory for this export only and never shown, not even in a repr.
     storage_key: Optional[str] = Field(None, repr=False, description=(
-        "The Core Hub storage key, to seal the secrets when Core Hub cannot (older than 2.3.2) or one of its seal calls "
-        "fails; it comes before the key configured on the Automator, and the values sealed with it open only with "
-        "exactly that key (the whitespace around it is not part of it). Not needed otherwise. A user who is not a "
-        "SUPER_ADMIN is not shown the secrets: no key helps, the export says how many are masked."))
+        "A Core Hub storage key to seal the secrets with: given, the Automator seals them with it and Core Hub is "
+        "not asked to, and the values open only with exactly that key (the whitespace around it is not part of it). "
+        "Without it Core Hub seals them (2.3.2 or later, signed in as a SUPER_ADMIN), else they are masked and the "
+        "export says why; the key configured on the Automator never seals an export. A user who is not a SUPER_ADMIN "
+        "is not shown the secrets: no key helps, the export says how many are masked."))
 
 
 class FullBackupRequest(ExportRequest):
@@ -800,8 +813,9 @@ def _attachment(payload: bytes, media_type: str, filename: str,
     )
 
 
-# What an export could not do with its secrets (masked instead of sealed, sealed with the public default key), for
-# the page to show next to the download: a JSON list of strings, never a secret. The archive lists them too.
+# What an export could not do with its secrets (masked instead of sealed, sealed with the public default key, the
+# webhook secrets in clear of a full backup or of GET /api/export/webhooks), for the page to show next to the
+# download: a JSON list of strings, never a secret. The archive lists them too.
 EXPORT_WARNINGS_HEADER = "X-Gluesync-Export-Warnings"
 
 
@@ -812,7 +826,7 @@ def _export_warnings_header(warnings: list[str]) -> Dict[str, str]:
 def _storage_key_texts(storage_key: Optional[str]) -> list[str]:
     """The texts to hide of a storage key given with a request: as given, and as used (without the whitespace
     around it)."""
-    return [storage_key, storage_key.strip()] if storage_key else []
+    return [storage_key, strip_key(storage_key)] if storage_key else []
 
 
 @contextlib.contextmanager
@@ -897,7 +911,12 @@ def _summarize_restore(results: Dict[str, Any]) -> str:
 
 def _export_full_backup_with_options(request: FullBackupRequest):
     """Like GET /api/export/full-backup, with the passphrase that seals the AI settings secrets and the storage key
-    that seals the others when Core Hub cannot (see ExportRequest)."""
+    that seals the others here instead of Core Hub (see ExportRequest).
+
+    A sync route: FastAPI runs it in a worker thread while the event loop keeps serving, logins included. So it runs
+    with the session pinned (AutomatorState.session_job), as the imports do: a login to another Core Hub meanwhile
+    never receives the clear secrets this export reads and sends to its own Core Hub to seal, the current password
+    of the AI settings export, or this session's token."""
     _require_login()
     if request.include_secrets and request.ai_settings_passphrase:
         try:
@@ -907,7 +926,7 @@ def _export_full_backup_with_options(request: FullBackupRequest):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     warnings: list[str] = []
-    with _storage_key_hidden(request.storage_key):
+    with state.session_job(), _storage_key_hidden(request.storage_key):
         try:
             zip_data = corehub.export_full_corehub_backup(
                 token=state.token,
@@ -935,23 +954,27 @@ def _full_backup_attachment(zip_data: bytes, warnings: list[str], media_type: st
 
 
 def _export_ai_settings(request: AiSettingsExportRequest):
-    """Download the AI settings bundle of the connected Core Hub (2.3.0.1+)."""
+    """Download the AI settings bundle of the connected Core Hub (2.3.0.1+).
+
+    A sync route, run in a worker thread: with the session pinned (see _export_full_backup_with_options), so the
+    current password it sends goes to this session's Core Hub only."""
     _require_login()
-    corehub.configure_core_hub(state.base_url, use_ssl=state.use_ssl, skip_verify=state.skip_verify)
-    try:
-        bundle = ai_settings.export_ai_settings(
-            state.token,
-            include_secrets=request.include_secrets,
-            passphrase=request.passphrase,
-            current_password=request.current_password,
-        )
-    except ai_settings.AiSettingsUnsupported as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except (ai_settings.AiSettingsError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.exception("Failed to export AI settings")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with state.session_job():
+        corehub.configure_core_hub(state.base_url, use_ssl=state.use_ssl, skip_verify=state.skip_verify)
+        try:
+            bundle = ai_settings.export_ai_settings(
+                state.token,
+                include_secrets=request.include_secrets,
+                passphrase=request.passphrase,
+                current_password=request.current_password,
+            )
+        except ai_settings.AiSettingsUnsupported as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ai_settings.AiSettingsError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Failed to export AI settings")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
     return Response(
@@ -1710,8 +1733,8 @@ def _register_bulk_routes(app: FastAPI) -> None:
 
 
 def _export_pipeline(pipeline_id: str, include_secrets: bool = False, storage_key: Optional[str] = None):
-    """The entities export of a pipeline; ``storage_key`` (from a POST body only) seals its secrets when Core Hub
-    cannot. The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
+    """The entities export of a pipeline; ``storage_key`` (from a POST body only) seals its secrets here instead of
+    Core Hub (see ExportRequest). The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
     warnings: list[str] = []
@@ -1757,8 +1780,8 @@ def _pipeline_backup_name(pipeline_id: str) -> str:
 
 def _export_pipeline_full_backup(pipeline_id: str, include_secrets: bool = False,
                                  storage_key: Optional[str] = None):
-    """The full backup of a pipeline; ``storage_key`` (from a POST body only) seals its secrets when Core Hub
-    cannot. The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
+    """The full backup of a pipeline; ``storage_key`` (from a POST body only) seals its secrets here instead of
+    Core Hub (see ExportRequest). The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
     warnings: list[str] = []
@@ -1954,7 +1977,7 @@ def _register_pipeline_routes(app: FastAPI) -> None:
               dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_pipeline_with_options(pipeline_id: str, request: ExportRequest):
         """Like GET /api/export/pipeline/{pipeline_id}, with the storage key (in the body, never in the URL) that
-        seals the secrets when Core Hub cannot."""
+        seals the secrets here instead of Core Hub."""
         return _export_pipeline(pipeline_id, request.include_secrets, request.storage_key)
 
     @app.get("/api/export/pipeline/{pipeline_id}/full", responses=_PIPELINE_EXPORT_RESPONSES,
@@ -1967,7 +1990,7 @@ def _register_pipeline_routes(app: FastAPI) -> None:
               dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_pipeline_full_backup_with_options(pipeline_id: str, request: ExportRequest):
         """Like GET /api/export/pipeline/{pipeline_id}/full, with the storage key (in the body, never in the URL)
-        that seals the secrets when Core Hub cannot."""
+        that seals the secrets here instead of Core Hub."""
         return _export_pipeline_full_backup(pipeline_id, request.include_secrets, request.storage_key)
 
     @app.post(
@@ -4103,10 +4126,11 @@ async def import_all(
     (JSON ``{backup pipeline id: {agentTag or agentId: password}}``, kept in memory only). Without them it is
     the Import All of before. One import at a time (409).
 
-    ``storageKey``: the storage key of the Core Hub that made the backup, to open its sealed (enc:v1) secrets. It is
-    the only key the web UI and the API open them with: the one configured on the Automator (GLUESYNC_STORAGE_KEY,
-    bootstrap-core-hub.json) is used only by the headless importer (automator_app.import_backup). Kept in memory
-    only.
+    ``storageKey``: the storage key the backup was sealed with (the key typed for its export, else the one of the Core
+    Hub that exported it; its secrets-warnings.txt says when a key typed sealed it), to open its sealed (enc:v1)
+    secrets. It is the only key the web UI and the API open them with: the one configured on the Automator
+    (GLUESYNC_STORAGE_KEY, bootstrap-core-hub.json) is used only by the headless importer
+    (automator_app.import_backup). Kept in memory only.
     """
 
     _require_session()
@@ -4123,7 +4147,7 @@ async def import_all(
     prune_workspace_sessions()
     try:
         # in a worker thread: the event loop keeps serving (a concurrent import gets its 409 at once)
-        result = await run_in_threadpool(functools.partial(
+        result = await _session_job(functools.partial(
             _import_archive, contents, agent_overrides_text=agent_overrides,
             resume_pipeline_id=resume_pipeline_id, plan=loaded_plan, agent_passwords=passwords,
             storage_key=storage_key))
@@ -4170,12 +4194,10 @@ def _existing_pipeline_names(errors: list[str]) -> set[str]:
     return existing_names
 
 
-def _materialize_validation_yaml(name: str, yaml_text: str, errors: list[str]) -> Optional[Path]:
-    """Write a pipeline YAML under the validate workspace; None (and an error) when it fails."""
+def _materialize_validation_yaml(name: str, yaml_text: str, errors: list[str], directory: Path) -> Optional[Path]:
+    """Write a pipeline YAML into ``directory``, the folder of this validation; None (and an error) when it fails."""
     try:
-        temp_dir = get_workspace_root() / "validate"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        return _write_session_file(temp_dir, YAML_SUFFIX, yaml_text.encode("utf-8"))
+        return _write_session_file(directory, YAML_SUFFIX, yaml_text.encode("utf-8"))
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Failed to materialize YAML %s to disk during validate-all", name)
         errors.append(f"{name}: failed to materialize YAML to disk: {exc}")
@@ -4222,7 +4244,20 @@ def _validate_pipeline_yaml(
 
 
 def _validate_archive_pipelines(contents: bytes, reserved_names: set[str], logs: list[str], errors: list[str]) -> None:
-    """Validate each per-pipeline YAML can be parsed and has schemas."""
+    """Validate each per-pipeline YAML can be parsed and has schemas.
+
+    The YAMLs are written into a folder of this validation's own, removed at the end: validations run in worker
+    threads, while the event loop prunes the stale folders of the workspace (prune_workspace_sessions), so a folder
+    shared by every validation could be removed between a validation's write and its read."""
+    directory = new_session_dir("validate")
+    try:
+        _validate_yaml_members(contents, reserved_names, logs, errors, directory)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _validate_yaml_members(contents: bytes, reserved_names: set[str], logs: list[str], errors: list[str],
+                           directory: Path) -> None:
     with _open_backup_zip(contents) as zf:
         for name in zf.namelist():
             stem_no_ext = _pipeline_yaml_stem(name)
@@ -4238,7 +4273,7 @@ def _validate_archive_pipelines(contents: bytes, reserved_names: set[str], logs:
                 errors.append(f"{name}: failed to read from archive: {exc}")
                 continue
 
-            yaml_path = _materialize_validation_yaml(name, yaml_text, errors)
+            yaml_path = _materialize_validation_yaml(name, yaml_text, errors, directory)
             if yaml_path is None:
                 continue
 
@@ -4309,7 +4344,7 @@ async def validate_all(
 
     contents = await _read_nonempty_upload(file)
     # in a worker thread: opening sealed values derives keys, which would stall the event loop meanwhile
-    return await run_in_threadpool(_validate_archive, contents, storage_key)
+    return await _session_job(_validate_archive, contents, storage_key)
 
 
 async def import_full_backup(
@@ -4322,8 +4357,8 @@ async def import_full_backup(
     Accepts the ZIP produced by /api/export/full-backup and restores each
     domain independently: global configs, SMTP, webhooks, thresholds,
     schedules, and pipelines (agents + entities + UDFs).
-    ``storageKey``: the storage key of the Core Hub that made the backup, to
-    open its sealed SMTP password and OIDC client secret (see import_all); kept
+    ``storageKey``: the storage key the backup was sealed with (see
+    import_all), to open its sealed SMTP password and OIDC client secret; kept
     in memory only.
     """
 
@@ -4331,7 +4366,7 @@ async def import_full_backup(
 
     contents = await _read_nonempty_upload(file)
     # in a worker thread: opening sealed values derives keys, which would stall the event loop meanwhile
-    results = await run_in_threadpool(_import_full_backup, contents, ai_settings_passphrase, storage_key)
+    results = await _session_job(_import_full_backup, contents, ai_settings_passphrase, storage_key)
     return ApiMessage(message="Full backup restore completed. " + _summarize_restore(results))
 
 
@@ -4394,15 +4429,15 @@ async def import_oidc(
 ) -> ApiMessage:
     """Restore OIDC configuration from a YAML backup.
 
-    ``storageKey``: the storage key of the Core Hub that made the backup, to
-    open its sealed client secret (see import_all); kept in memory only.
+    ``storageKey``: the storage key the backup was sealed with (see
+    import_all), to open its sealed client secret; kept in memory only.
     """
     _require_session()
 
     contents = await _read_nonempty_upload(file)
     oidc_data = _parse_uploaded_yaml(contents)
     # in a worker thread: opening a sealed value derives a key, which would stall the event loop meanwhile
-    result = await run_in_threadpool(_import_oidc, oidc_data, storage_key)
+    result = await _session_job(_import_oidc, oidc_data, storage_key)
 
     summary_parts = [f"{key}: {res.get('status', 'unknown')}" for key, res in result.items() if isinstance(res, dict)]
     warning = result.get("warning")
@@ -4999,7 +5034,7 @@ class ImportPreviewRequest(BaseModel):
     uploadId: str
     plan: Optional[Dict[str, Any]] = None
     agent_passwords: Optional[Dict[str, Dict[str, str]]] = None
-    # The storage key of the Core Hub that made the backup, to open its sealed secrets (see import_all).
+    # The storage key the backup was sealed with, to open its sealed secrets (see import_all).
     storageKey: Optional[str] = Field(None, repr=False)
 
     def __repr__(self) -> str:  # never show the passwords
@@ -5026,7 +5061,7 @@ async def import_analyze(file: UploadFile = File(...),
     request, whether it opens them. The key is not kept with the upload: send it again to import."""
     _require_session()
     contents = await _read_capped_upload(file, import_upload_max_bytes())
-    analysis = await run_in_threadpool(_analyze_archive, contents, False, storage_key)
+    analysis = await _session_job(_analyze_archive, contents, False, storage_key)
     analysis["uploadId"] = store_import_upload(contents)
     return analysis
 
@@ -5037,7 +5072,7 @@ async def import_preview(request: ImportPreviewRequest) -> Dict[str, Any]:
     plan = _load_plan_or_400(request.plan)
     passwords = {str(k): dict(v) for k, v in (request.agent_passwords or {}).items()}
     contents = load_import_upload(request.uploadId)
-    return await run_in_threadpool(_locked_preview, contents, plan, passwords, request.storageKey)
+    return await _session_job(_locked_preview, contents, plan, passwords, request.storageKey)
 
 
 def _locked_preview(contents: bytes, plan: import_plan.ImportPlan,
@@ -5054,7 +5089,7 @@ def _locked_preview(contents: bytes, plan: import_plan.ImportPlan,
 
 def _register_import_routes(app: FastAPI) -> None:
     """The Export All import and validation routes and the backup restore routes."""
-    # The routes that take the storage key of the exporting Core Hub (in the body) refuse it in the URL.
+    # The routes that take the storage key the backup was sealed with (in the body) refuse it in the URL.
     keyed = {"methods": ["POST"], "dependencies": _STORAGE_KEY_NOT_IN_URL}
     app.add_api_route("/api/import/all", import_all, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
     app.add_api_route("/api/import/analyze", import_analyze, responses=_ARCHIVE_IMPORT_RESPONSES, **keyed)
@@ -5066,8 +5101,8 @@ def _register_import_routes(app: FastAPI) -> None:
 
 
 def _export_all_pipelines(include_secrets: bool = False, storage_key: Optional[str] = None):
-    """Export All; ``storage_key`` (from a POST body only) seals the secrets when Core Hub cannot. The warnings
-    about its secrets travel in EXPORT_WARNINGS_HEADER."""
+    """Export All; ``storage_key`` (from a POST body only) seals the secrets here instead of Core Hub (see
+    ExportRequest). The warnings about its secrets travel in EXPORT_WARNINGS_HEADER."""
     _require_session()
 
     warnings: list[str] = []
@@ -5116,8 +5151,8 @@ def _export_corehub_config(export: Callable[..., Any], failure_message: str, wit
 
 def _export_config_with_secret(export: Callable[..., Any], failure_message: str, include_secrets: bool,
                                storage_key: Optional[str]):
-    """A global configuration with a secret (``storage_key``, from a POST body only, seals it when Core Hub cannot).
-    The warnings about it travel in EXPORT_WARNINGS_HEADER."""
+    """A global configuration with a secret (``storage_key``, from a POST body only, seals it here instead of Core
+    Hub). The warnings about it travel in EXPORT_WARNINGS_HEADER."""
     warnings: list[str] = []
     with _storage_key_hidden(storage_key):
         response = _export_corehub_config(export, failure_message, include_secrets=include_secrets,
@@ -5170,7 +5205,7 @@ def _register_export_routes(app: FastAPI) -> None:
     @app.post("/api/export/all-pipelines", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_all_pipelines_with_options(request: ExportRequest):
         """Like GET /api/export/all-pipelines, with the storage key (in the body, never in the URL) that seals the
-        secrets when Core Hub cannot."""
+        secrets here instead of Core Hub."""
         return _export_all_pipelines(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/global-configs", responses=_COREHUB_CALL_RESPONSES)
@@ -5186,13 +5221,20 @@ def _register_export_routes(app: FastAPI) -> None:
     @app.post("/api/export/smtp", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_smtp_with_options(request: ExportRequest):
         """Like GET /api/export/smtp, with the storage key (in the body, never in the URL) that seals the password
-        when Core Hub cannot."""
+        here instead of Core Hub."""
         return _export_smtp(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/webhooks", responses=_COREHUB_CALL_RESPONSES)
     async def export_webhooks():
-        """Export webhooks configuration from CoreHub."""
-        return _export_corehub_config(corehub.export_webhooks_config, "Failed to export webhooks config")
+        """Export webhooks configuration from CoreHub, their signing secrets, custom header values and URLs with a
+        user part or a query string in clear (Core Hub cannot restore them otherwise yet), and so the URLs that the
+        error messages of their delivery logs and dead letters quote: EXPORT_WARNINGS_HEADER says so when it holds
+        one."""
+        warnings: list[str] = []
+        response = _export_corehub_config(corehub.export_webhooks_config, "Failed to export webhooks config",
+                                          warnings=warnings)
+        response.headers.update(_export_warnings_header(warnings))
+        return response
 
     @app.get("/api/export/thresholds", responses=_COREHUB_CALL_RESPONSES)
     async def export_thresholds():
@@ -5217,7 +5259,7 @@ def _register_export_routes(app: FastAPI) -> None:
     @app.post("/api/export/oidc", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
     async def export_oidc_with_options(request: ExportRequest):
         """Like GET /api/export/oidc, with the storage key (in the body, never in the URL) that seals the client
-        secret when Core Hub cannot."""
+        secret here instead of Core Hub."""
         return _export_oidc(request.include_secrets, request.storage_key)
 
     @app.get("/api/export/full-backup", responses=_COREHUB_CALL_RESPONSES, dependencies=_STORAGE_KEY_NOT_IN_URL)
@@ -5531,6 +5573,12 @@ async def _execute_run(run_id: str, request: RunRequest) -> None:
 
 
 async def _execute_run_body(run_id: str, request: RunRequest) -> None:
+    # The session, pinned for the run (see _session_job); its executor calls run in a copy of this context.
+    with state.session_job():
+        await _execute_run_in_session(run_id, request)
+
+
+async def _execute_run_in_session(run_id: str, request: RunRequest) -> None:
     token = state.token
     base_url = state.base_url
     if not token or not base_url:
@@ -5596,10 +5644,12 @@ async def _execute_run_body(run_id: str, request: RunRequest) -> None:
                 with contextlib.suppress(OSError):
                     planned_temp.unlink(missing_ok=True)
 
-    result = await loop.run_in_executor(None, _run_sync)
+    # Unlike run_in_threadpool, run_in_executor does not run its function in a copy of this context: give it one.
+    result = await loop.run_in_executor(None, contextvars.copy_context().run, _run_sync)
     # Blocking Core Hub GET/PUT: keep them off the event loop.
     completed = await loop.run_in_executor(
         None,
+        contextvars.copy_context().run,
         lambda: _complete_pipeline_after_entity_import(request.pipeline_id, result, dry_run=bool(request.dry_run)),
     )
     if completed:
@@ -5781,17 +5831,20 @@ async def entity_plan_preview(body: EntityPlanBody) -> Dict[str, Any]:
     plan = _load_entity_plan_or_400(body.plan)
     yaml_config = _yaml_config_for_entity_preview(body)
     try:
-        existing, listing_error = await run_in_threadpool(_existing_entity_sources, body.pipeline_id)
-        existing_columns = await run_in_threadpool(_preview_existing_columns_lookup, body.pipeline_id)
-        return await run_in_threadpool(
-            entity_plan_runtime.preview_payload,
-            yaml_config=yaml_config,
-            plan=plan,
-            pipeline_id=body.pipeline_id,
-            existing_sources=existing,
-            existing_columns=existing_columns,
-            listing_error=listing_error,
-        )
+        # every read from the one session (see _session_job): the preview too, as its column lookup reads Core Hub
+        # lazily, table by table, while it runs
+        with state.session_job():
+            existing, listing_error = await _session_job(_existing_entity_sources, body.pipeline_id)
+            existing_columns = await _session_job(_preview_existing_columns_lookup, body.pipeline_id)
+            return await _session_job(
+                entity_plan_runtime.preview_payload,
+                yaml_config=yaml_config,
+                plan=plan,
+                pipeline_id=body.pipeline_id,
+                existing_sources=existing,
+                existing_columns=existing_columns,
+                listing_error=listing_error,
+            )
     except import_plan.PlanError as exc:
         raise HTTPException(status_code=400, detail=f"Entity import plan: {exc}") from exc
 

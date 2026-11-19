@@ -1,7 +1,7 @@
 // Customizable import of an Export All backup: Analyze -> Customize -> Preview -> Import selected.
 // Passwords typed here stay in this page's memory: they are sent with the preview / import request only,
-// never put in the plan JSON (Download plan) and never stored. So is the Core Hub storage key of the exporting
-// installation (read from its field for each request): it opens the sealed secrets of the backup.
+// never put in the plan JSON (Download plan) and never stored. So is the Core Hub storage key the backup was sealed
+// with (read from its field for each request): it opens the sealed secrets of the backup.
 
 const PARTS = [
   ['udfs', 'UDFs'],
@@ -273,7 +273,8 @@ export function initCustomImport({ fileInput, root, setMessage, log, storageKeyI
       const masked = agent.maskedSecrets?.length
         ? el('p', { className: 'message warning' }, `Not in the backup: ${agent.maskedSecrets.join(', ')}. `
           + 'The import refuses this pipeline until they are written into agents-config.yaml; a sealed one opens '
-          + 'with the storage key of the exporting installation.')
+          + 'with the storage key the backup was sealed with (typed for its export, else that of the Core Hub that '
+          + 'exported it).')
         : null;
       return el('div', { className: 'custom-import-agent', dataset: { agent: ref } },
         el('div', { className: 'custom-import-agent-title' },
@@ -351,7 +352,8 @@ export function initCustomImport({ fileInput, root, setMessage, log, storageKeyI
       el('h3', {}, 'Customize the import'),
       el('p', { className: 'hint-text' },
         'Enter SOURCE and TARGET passwords when the backup shows masked values, then Preview before Import selected. '
-        + 'Sealed secrets open with the Core Hub storage key of the exporting installation, entered above.'),
+        + 'Sealed secrets open with the Core Hub storage key the backup was sealed with, entered above: the key typed '
+        + 'for its export, else that of the Core Hub that exported it.'),
       analysis.sealedSecrets ? el('p', { className: 'message' }, analysis.sealedSecrets) : null,
       analysis.warnings?.length ? el('p', { className: 'message warning' }, analysis.warnings.join('\n')) : null,
       el('fieldset', { className: 'fieldset' }, el('legend', {}, 'Global settings'),

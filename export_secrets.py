@@ -19,18 +19,30 @@
 # Copyright (C) 2025 MOLO17. All rights reserved.
 
 """How an export writes the secrets it holds: masked, or sealed (``enc:v1:``) so they open only on a CoreHub with the
-same storage key. Never in clear text.
+same storage key. Never in clear text, with one exception: the webhooks (``webhooks.yaml`` of a full CoreHub backup,
+and the answer of ``GET /api/export/webhooks``; see below).
 
-One :class:`SecretWriter` per export. Without "Include secrets" every secret is masked. With it:
+One :class:`SecretWriter` per export. Without "Include secrets" every secret is masked (the OIDC client secret
+blank, which CoreHub reads as "keep the one you have" while its OIDC is enabled). With it:
 
-1. CoreHub seals them when it can (2.3.2 and later, for a SUPER_ADMIN): its own storage key is by definition the one
-   its import opens them with;
-2. else the Automator seals them itself, with the storage key it was given (see ``utils.storage_key``), and so it does
-   when a seal call to a CoreHub that seals fails (for that call and the rest of the export);
-3. else they are masked, and the export says why.
+1. a storage key given for this export (typed in the Export card, ``storage_key`` in the body of a POST export
+   route): the Automator seals them itself, with that key, and CoreHub is not asked to seal. The export says that its
+   values open only with exactly that key (and, when the key typed is the public default one, that anyone can open
+   them). Never a word about the key itself: no fingerprint, no comparison with any other key;
+2. else CoreHub seals them (2.3.2 and later, for a SUPER_ADMIN): its own storage key is by definition the one its
+   import opens them with. When one of its seal calls fails, the values of that call and every secret after them in
+   the export are masked, and the export says why;
+3. else (a CoreHub before 2.3.2, a user who is not a SUPER_ADMIN, a CoreHub that could not be asked) they are masked,
+   and the export says why.
 
-Sealed with a key given for the export, which may not be CoreHub's, the export says that its values open only with
-exactly that key. Never a word about the key itself: no fingerprint, no comparison with the configured key.
+The key configured on the Automator (``GLUESYNC_STORAGE_KEY``, ``bootstrap-core-hub.json``: see ``utils.storage_key``)
+never seals an export, as it never opens one in the web app (see ``import_secrets``). The web login takes any CoreHub:
+a fake one that says it cannot seal would otherwise have the texts it serves as secrets sealed with that key (an oracle
+to guess it offline) and learn from the warnings whether it is the public default; and a key typed to move pipelines
+to another installation would lose, silently, to the key of the CoreHub that seals. Nor does a command-line tool seal
+with a storage key: the headless importer only imports, ``ai_settings.py export --include-secrets`` seals with a
+passphrase of its own, and ``courier_export.py --include-secrets`` prints the Courier header values to its operator as
+CoreHub gives them (a tool apart from these exports). So nothing seals with the configured key.
 
 A secret CoreHub did not show (``<hidden>``, a masked Courier header: it shows them to a SUPER_ADMIN only) cannot be
 sealed by anyone: it is masked, and an export "with secrets" says how many were.
@@ -39,17 +51,29 @@ The secrets of one file are taken while the file is built and written in one go 
 (:class:`SecretBatch`): CoreHub seals a whole file with one call, as each call costs a key derivation. Every call of
 one export after the first names the salt of the first answer, so that the export has one salt, as one the Automator
 seals itself: an import derives at most ``utils.sealed_secrets.MAX_DERIVATIONS`` keys.
+
+The exception: the webhooks (``webhooks.yaml`` of a full CoreHub backup, and the JSON answer of
+``GET /api/export/webhooks``) are written as CoreHub gives them, their signing secrets (``webhookSecret``), custom
+header values (``Authorization: Bearer ...``) and URLs in clear, with or without "Include secrets". CoreHub's webhook
+PUT neither opens a sealed value nor keeps the stored secret of one sent back masked (it saves the list as it receives
+it), so a sealed or masked value would break the restore. Their delivery logs and dead letters go with them, as CoreHub
+gives them: the error message of a delivery that failed can quote the URL CoreHub's HTTP client could not reach, an old
+one too (a webhook deleted or changed since). Whenever they carry one (a signing secret, a custom header value, or a URL
+with a user part or a query string, of a webhook or quoted by such an error message), the export says so
+(:func:`webhooks_in_clear_warning`): the file, or what is kept of the answer, must be kept as a secret. A URL can be a
+credential by its path alone (Slack, Teams, Discord): no warning can tell, so the webhooks are a secret in any case.
 """
 
 import copy
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import corehub_seal
 from courier_support import MASKED_HEADER_VALUE
 from utils import sealed_secrets
+from utils.redact import url_carries_credential, urls_in_text
 from utils.sealed_secrets import COREHUB_HIDDEN_SECRET, MASKED_SECRET, Sealer, is_masked, is_sealed, write_secrets
-from utils.storage_key import StorageKey, given_storage_key, resolve_storage_key
+from utils.storage_key import StorageKey, given_storage_key
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +83,27 @@ COURIER_HEADER_FIELD = "courier.endpoint.headers.{index}.valueTemplate"
 # The client secret of the OIDC configuration of a full CoreHub backup. CoreHub 2.3.2+ opens it on PUT /oidc/configuration.
 OIDC_CLIENT_SECRET_FIELD = "oidc.clientSecret"
 
-# The note an archive carries when its secrets are not all sealed, or sealed with the public default key.
+# The note an archive carries when its secrets are not all sealed, sealed with the public default key, or (the
+# webhooks of a full backup) in clear.
 WARNINGS_FILE_NAME = "secrets-warnings.txt"
+# The file of a full CoreHub backup that holds the webhooks, and the secrets of a webhook it holds in clear.
+WEBHOOKS_FILE_NAME = "webhooks.yaml"
+WEBHOOK_SECRET_KEY = "webhookSecret"
+WEBHOOK_HEADERS_KEY = "customHeaders"
+WEBHOOK_URL_KEY = "webhookUrl"
+# The entries of a webhooks.yaml that hold webhook deliveries, and the field of a delivery that can quote a webhook's
+# URL: Core Hub keeps there what its HTTP client said of a delivery that failed, the URL it could not reach included
+# ("Request timeout has expired [url=https://.../in?token=..., request_timeout=30000 ms]").
+WEBHOOK_DELIVERY_KEYS = ("delivery_logs", "dead_letters")
+WEBHOOK_ERROR_KEY = "errorMessage"
 
 # How a writer writes a secret.
 MASK = "mask"
 LOCAL = "local"
 REMOTE = "remote"
 
+# What an export says when the key that sealed it is the public default one: the key typed for the export, or the one
+# of the CoreHub that sealed it (it says so in its answer). Never about a key configured on the Automator.
 DEFAULT_KEY_WARNING = (
     "The secrets are sealed with the default Core Hub storage key, which is public: anyone who has this export can "
     "open them. Keep the export as safe as the secrets themselves."
@@ -77,11 +114,20 @@ GIVEN_KEY_NOTE = (
     "Hub opens them only if that is its storage key; else give that same key with the import."
 )
 _HOW_TO_SEAL = (
-    "To export them sealed, give the Automator the Core Hub storage key (GLUESYNC_STORAGE_KEY, or the "
-    "bootstrap-core-hub.json of Core Hub), or export from a Core Hub 2.3.2 or later signed in as a SUPER_ADMIN."
+    "To export them sealed, give the Core Hub storage key with the export (the \"Core Hub storage key\" field of the "
+    "Export card, storage_key in the body of a POST export route), or export from a Core Hub 2.3.2 or later signed in "
+    "as a SUPER_ADMIN. A key configured on the Automator never seals an export."
 )
 # A user who is not a SUPER_ADMIN is not shown the secrets: no storage key helps.
 _HOW_TO_SEAL_AS_SUPER_ADMIN = "To export them, export signed in as a SUPER_ADMIN."
+# A key was given for the export, but this build cannot seal with it. CoreHub is not asked instead: its values would
+# open only with its own key, which may not be the one the user means.
+CANNOT_SEAL_WITH_GIVEN_KEY = (
+    "Secrets were masked, not exported: this build of the Automator cannot seal them with the storage key given for "
+    "this export (the 'cryptography' package is missing), and Core Hub was not asked to seal them instead (they would "
+    "open only with its own storage key). Export with a build that has it, or without a key from a Core Hub 2.3.2 or "
+    "later signed in as a SUPER_ADMIN."
+)
 
 # One item of a batch: the field path, the clear text, and what to write when it is masked.
 _Item = Tuple[str, str, str]
@@ -101,20 +147,21 @@ class SecretWriter:
     say about them in ``warnings`` (each one is logged once too)."""
 
     def __init__(self, mode: str, *, storage_key: Optional[StorageKey] = None, token: Optional[str] = None,
-                 fetch: Any = None, warnings: Optional[List[str]] = None, key_given: bool = False):
+                 fetch: Any = None, warnings: Optional[List[str]] = None):
         self.mode = mode
         self._warnings: List[str] = []
         # How many secrets CoreHub did not show, so that nobody could seal them (an export "with secrets" only).
         self._withheld = 0
-        # The key the Automator seals with (sealing remotely: when a seal call fails), and whether it was given for
-        # this export rather than configured on the Automator.
+        # The key given for this export, which the Automator seals with (sealing here only).
         self._storage_key = storage_key
-        self._key_given = key_given
         self._sealer: Optional[Sealer] = None
         self._token = token
         self._fetch = fetch
         # The salt CoreHub drew for the first seal call of this export: every later call names it.
         self._salt: Optional[str] = None
+        # Why a seal call of this export failed, and how many secrets were masked since (that call's and the rest).
+        self._seal_failure: Optional[str] = None
+        self._unsealed = 0
         for message in warnings or ():
             self.warn(message)
 
@@ -123,21 +170,21 @@ class SecretWriter:
         return cls(MASK, warnings=warnings)
 
     @classmethod
-    def sealing_locally(cls, storage_key: StorageKey, given: bool = False) -> "SecretWriter":
-        """Sealed here with ``storage_key``, ``given`` for this export (else configured on the Automator)."""
-        return cls(LOCAL, storage_key=storage_key, key_given=given, warnings=_local_warnings(storage_key, given))
+    def sealing_locally(cls, storage_key: StorageKey) -> "SecretWriter":
+        """Sealed here with ``storage_key``, the key given for this export: CoreHub is not asked to seal."""
+        return cls(LOCAL, storage_key=storage_key, warnings=_given_key_warnings(storage_key))
 
     @classmethod
-    def sealing_on_corehub(cls, token: str, fetch: Any = None, fallback: Optional[StorageKey] = None,
-                           given: bool = False) -> "SecretWriter":
-        """Sealed by CoreHub; when a seal call fails, sealed here with ``fallback`` (``given`` for this export, else
-        configured on the Automator), or masked without one."""
-        return cls(REMOTE, token=token, fetch=fetch, storage_key=fallback, key_given=given)
+    def sealing_on_corehub(cls, token: str, fetch: Any = None) -> "SecretWriter":
+        """Sealed by CoreHub; when a seal call fails, its values and the rest of the export are masked."""
+        return cls(REMOTE, token=token, fetch=fetch)
 
     @property
     def warnings(self) -> List[str]:
-        """What the export should say about its secrets: the warnings, then how many CoreHub did not show."""
-        return self._warnings + ([withheld_warning(self._withheld)] if self._withheld else [])
+        """What the export should say about its secrets: the warnings, then how many were masked after a seal call
+        failed, then how many CoreHub did not show."""
+        failed = [failed_seal_warning(self._unsealed, self._seal_failure)] if self._seal_failure is not None else []
+        return self._warnings + failed + ([withheld_warning(self._withheld)] if self._withheld else [])
 
     def warn(self, message: str) -> None:
         if message not in self._warnings:
@@ -186,35 +233,35 @@ class SecretWriter:
         return [self._sealer.seal(text, field) for field, text in pairs]
 
     def _seal_on_corehub(self, pairs: List[Tuple[str, str]]) -> List[Optional[str]]:
-        try:
-            sealed, default_key = corehub_seal.seal(pairs, self._token, fetch=self._fetch, salt=self._salt)
-        except corehub_seal.SealError as error:
-            return self._after_failed_seal(pairs, error)
-        if default_key:
-            self.warn(DEFAULT_KEY_WARNING)
-        if self._salt is None and sealed:
-            self._salt = sealed_secrets.salt_of(sealed[0])
-        return list(sealed)
-
-    def _after_failed_seal(self, pairs: List[Tuple[str, str]], error: Exception) -> List[Optional[str]]:
-        """What is written for ``pairs`` CoreHub did not seal: sealed here with the key the Automator has, and so is
-        the rest of the export; masked without one. The warning says which (never where the key is)."""
-        failed = f"Core Hub did not seal {len(pairs)} secret(s)"
-        if self._storage_key is None:
-            self.warn(f"{failed}, which are masked instead: {error}. Export again to have them sealed.")
-            return [None] * len(pairs)
-        whose = "given for this export" if self._key_given else "configured on the Automator"
-        self.warn(f"{failed}: {error}. The Automator sealed them, and the rest of this export, with the storage key "
-                  f"{whose} instead.")
-        self.mode = LOCAL
-        for message in _local_warnings(self._storage_key, self._key_given):
-            self.warn(message)
-        return self._seal_locally(pairs)
+        if self._seal_failure is None:
+            try:
+                sealed, default_key = corehub_seal.seal(pairs, self._token, fetch=self._fetch, salt=self._salt)
+            except corehub_seal.SealError as error:
+                self._seal_failure = str(error)
+                logger.warning("Core Hub did not seal %d secret(s) of this export (%s): they and the rest of its "
+                               "secrets are masked", len(pairs), error)
+            else:
+                if default_key:
+                    self.warn(DEFAULT_KEY_WARNING)
+                if self._salt is None and sealed:
+                    self._salt = sealed_secrets.salt_of(sealed[0])
+                return list(sealed)
+        # A seal call of this export failed: masked, never sealed with any other key (see the module).
+        self._unsealed += len(pairs)
+        return [None] * len(pairs)
 
 
-def _local_warnings(storage_key: StorageKey, given: bool) -> List[str]:
-    """What an export sealed here with ``storage_key`` (``given`` for it, else configured on the Automator) says."""
-    return ([DEFAULT_KEY_WARNING] if storage_key.is_default else []) + ([GIVEN_KEY_NOTE] if given else [])
+def _given_key_warnings(storage_key: StorageKey) -> List[str]:
+    """What an export sealed here with ``storage_key``, the key given for it, says: that its values open only with
+    that key, and whether that key (the user typed it) is the public default one."""
+    return ([DEFAULT_KEY_WARNING] if storage_key.is_default else []) + [GIVEN_KEY_NOTE]
+
+
+def failed_seal_warning(count: int, error: str) -> str:
+    """What an export says when one of its seal calls failed: ``count`` secrets (that call's, and every one after it)
+    are masked. ``error`` is a ``corehub_seal.SealError`` text, which quotes neither a secret nor CoreHub's answer."""
+    return (f"Core Hub did not seal {count} secret(s) of this export, which are masked instead: a seal call failed "
+            f"({error}), and no secret after it was sent to be sealed. Export again to have them sealed.")
 
 
 class SecretBatch:
@@ -315,40 +362,124 @@ _WHY_CORE_HUB_DID_NOT_SEAL = {
 }
 
 
-def not_sealed_warning(support: str, storage_key: Optional[StorageKey]) -> str:
-    """Why an export with "Include secrets" masks them, and what to do about it."""
-    reasons = [_WHY_CORE_HUB_DID_NOT_SEAL.get(support, "this Core Hub cannot seal secrets (it needs Gluesync 2.3.2 "
-                                                       "or later)")]
-    if storage_key is None:
-        reasons.append("the Automator has no storage key")
-    else:
-        reasons.append("this build of the Automator cannot seal secrets itself (the 'cryptography' package is missing)")
+# Why an export given no storage key masks its secrets: CoreHub did not seal them, and nothing else does.
+NO_KEY_GIVEN = "no storage key was given for this export"
+
+
+def not_sealed_warning(support: str) -> str:
+    """Why an export with "Include secrets" and no storage key given for it masks them, and what to do about it."""
+    reason = _WHY_CORE_HUB_DID_NOT_SEAL.get(support, "this Core Hub cannot seal secrets (it needs Gluesync 2.3.2 or "
+                                                     "later)")
     if support == corehub_seal.NOT_SUPER_ADMIN:
         how = _HOW_TO_SEAL_AS_SUPER_ADMIN
     elif support == corehub_seal.UNREACHABLE:
         how = f"Export again. {_HOW_TO_SEAL}"
     else:
         how = _HOW_TO_SEAL
-    return f"Secrets were masked, not exported: {' and '.join(reasons)}. {how}"
+    return f"Secrets were masked, not exported: {reason}, and {NO_KEY_GIVEN}. {how}"
 
 
-def secret_writer_for_export(token: str, include_secrets: bool, storage_key: Optional[str] = None,
+def secret_writer_for_export(token: str, include_secrets: bool, storage_key: Union[str, StorageKey, None] = None,
                              fetch: Any = None) -> SecretWriter:
-    """The writer of one export. ``storage_key`` is a key given for this export: it comes before the configured one,
-    to seal when CoreHub cannot, or when one of its seal calls fails. For a user who is not a SUPER_ADMIN, CoreHub does
-    not show most secrets: the writer says how many."""
+    """The writer of one export. ``storage_key`` is a key given for this export (typed in the Export card, sent in the
+    body of a POST export route): the Automator seals with it, and CoreHub is not asked to seal. Without one CoreHub
+    seals, else the secrets are masked and the writer says why. The key configured on the Automator never seals (see
+    the module), so this never looks it up. For a user who is not a SUPER_ADMIN, CoreHub does not show most secrets:
+    the writer says how many."""
     if not include_secrets:
         return SecretWriter.masking()
-    support = corehub_seal.seal_support(token, fetch=fetch)
     given = given_storage_key(storage_key)
-    key = resolve_storage_key(given)
-    usable = key if key is not None and sealed_secrets.crypto_available() else None
+    if given is not None:
+        if not sealed_secrets.crypto_available():
+            return SecretWriter.masking([CANNOT_SEAL_WITH_GIVEN_KEY])
+        logger.info("Sealing the secrets of this export with the storage key given for it")
+        return SecretWriter.sealing_locally(given)
+    support = corehub_seal.seal_support(token, fetch=fetch)
     if support == corehub_seal.SEALS:
-        return SecretWriter.sealing_on_corehub(token, fetch, fallback=usable, given=given is not None)
-    if usable is not None:
-        logger.info("Sealing the secrets of this export with the storage key from %s", usable.source)
-        return SecretWriter.sealing_locally(usable, given=given is not None)
-    return SecretWriter.masking([not_sealed_warning(support, key)])
+        return SecretWriter.sealing_on_corehub(token, fetch)
+    return SecretWriter.masking([not_sealed_warning(support)])
+
+
+def _webhook_list(config: Any) -> List[Dict[str, Any]]:
+    """The webhooks of the ``webhooks`` entry of a ``webhooks.yaml``: CoreHub's list, which the export wraps as
+    ``{"value": [...]}``; any other shape (a single webhook, the list under ``webhooks`` or ``items``) is read too,
+    as the warning must not miss one."""
+    if isinstance(config, dict) and set(config) == {"value"}:
+        config = config["value"]
+    if isinstance(config, dict):
+        if WEBHOOK_SECRET_KEY in config or WEBHOOK_HEADERS_KEY in config or WEBHOOK_URL_KEY in config:
+            return [config]
+        config = config.get("webhooks", config.get("items"))
+    return _dicts(config)
+
+
+def webhook_secrets_in_clear(webhooks: Any) -> int:
+    """How many secrets the ``webhooks`` entry of a ``webhooks.yaml`` holds in clear: every non-empty signing secret
+    (``webhookSecret``) and custom header value of every webhook, and every URL with a user part (a password, or a
+    user alone: ``https://TOKEN@host``) or a query string (``utils.redact.url_carries_credential``)."""
+    count = 0
+    for webhook in _webhook_list(webhooks):
+        secret = webhook.get(WEBHOOK_SECRET_KEY)
+        count += 1 if isinstance(secret, str) and secret.strip() else 0
+        headers = webhook.get(WEBHOOK_HEADERS_KEY)
+        values = headers.values() if isinstance(headers, dict) else ()
+        count += sum(1 for value in values if isinstance(value, str) and value.strip())
+        count += 1 if url_carries_credential(webhook.get(WEBHOOK_URL_KEY)) else 0
+    return count
+
+
+def _error_messages(node: Any, depth: int = 0) -> List[str]:
+    """Every ``errorMessage`` text in the delivery logs or dead letters ``node`` (CoreHub's list, wrapped by the export
+    as ``{"value": [...]}``, or any other nesting of maps and lists)."""
+    if depth > 8:
+        return []
+    if isinstance(node, dict):
+        found = [node[WEBHOOK_ERROR_KEY]] if isinstance(node.get(WEBHOOK_ERROR_KEY), str) else []
+        return found + [text for key, value in node.items() if key != WEBHOOK_ERROR_KEY
+                        for text in _error_messages(value, depth + 1)]
+    if isinstance(node, list):
+        return [text for item in node for text in _error_messages(item, depth + 1)]
+    return []
+
+
+def webhook_urls_quoted_in_clear(deliveries: Any, webhooks: Any = None) -> int:
+    """How many distinct URLs carrying a credential the error messages of ``deliveries`` (the ``delivery_logs`` or
+    ``dead_letters`` entries of a ``webhooks.yaml``) quote, as Core Hub's HTTP client reported a delivery that failed:
+    a webhook deleted or changed since, within the retention of its logs, leaves its old URL there. A URL of one of
+    ``webhooks`` (the ``webhooks`` entry) is not counted again."""
+    listed = {str(webhook.get(WEBHOOK_URL_KEY)).strip() for webhook in _webhook_list(webhooks)}
+    quoted = {url for text in _error_messages(deliveries) for url in urls_in_text(text)
+              if url_carries_credential(url)}
+    return len(quoted - listed)
+
+
+def webhooks_file_secrets_in_clear(configs: Any) -> int:
+    """How many secrets a ``webhooks.yaml`` (``configs``: the export's map of ``webhooks``, ``delivery_logs``,
+    ``dead_letters``...) holds in clear: those of its webhooks (:func:`webhook_secrets_in_clear`) and the other URLs
+    with a credential that its delivery logs and dead letters quote (:func:`webhook_urls_quoted_in_clear`)."""
+    if not isinstance(configs, dict):
+        return 0
+    webhooks = configs.get("webhooks")
+    deliveries = [configs.get(key) for key in WEBHOOK_DELIVERY_KEYS]
+    return webhook_secrets_in_clear(webhooks) + webhook_urls_quoted_in_clear(deliveries, webhooks)
+
+
+_WEBHOOK_SECRET_KINDS = ("signing secrets, custom header values such as an Authorization header, and URLs with a "
+                         "user part or a query string, of the webhooks or quoted by the error messages of their "
+                         "delivery logs and dead letters")
+_WHY_WEBHOOKS_IN_CLEAR = ("Core Hub cannot restore them sealed or masked yet (its webhook settings neither open a "
+                          "sealed value nor keep the stored secret of one sent back masked)")
+
+
+def webhooks_in_clear_warning(count: int, in_backup: bool = True) -> str:
+    """What an export says when the webhooks it holds carry ``count`` secrets in clear (see the module): in
+    ``webhooks.yaml`` of a backup (``in_backup``), else in the JSON answer of ``GET /api/export/webhooks``."""
+    if in_backup:
+        return (f"{WEBHOOKS_FILE_NAME} carries {count} webhook secret(s) in clear ({_WEBHOOK_SECRET_KINDS}), with or "
+                f"without \"Include secrets\": {_WHY_WEBHOOKS_IN_CLEAR}. Keep {WEBHOOKS_FILE_NAME}, and so this "
+                "backup, as a secret.")
+    return (f"These webhooks carry {count} secret(s) in clear ({_WEBHOOK_SECRET_KINDS}), as Core Hub gives them: "
+            f"{_WHY_WEBHOOKS_IN_CLEAR}. Keep whatever is saved of this answer as a secret.")
 
 
 def warnings_note(warnings: List[str]) -> str:

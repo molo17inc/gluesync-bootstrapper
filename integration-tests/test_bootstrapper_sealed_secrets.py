@@ -66,6 +66,23 @@ class SchemeTests(unittest.TestCase):
         self.assertEqual(first.split(":")[3], second.split(":")[3])
         self.assertNotEqual(first.split(":")[4], second.split(":")[4])
 
+    def test_the_shared_vector_opens_with_its_key_padded_with_ascii_whitespace_only(self):
+        """The vector Core Hub's own test opens too: a storage key written with ASCII whitespace around it (in
+        bootstrap-core-hub.json, typed, in GLUESYNC_STORAGE_KEY) is the same key on both sides; with any other
+        character around it (a no-break space, an em space, an ideographic space, U+001C, which Kotlin's trim() would
+        strip) it is another key on both sides. Core Hub strips with trim { it in " \t\n\r\u000B\u000C" }."""
+        from utils.storage_key import given_storage_key  # pylint: disable=import-outside-toplevel
+
+        for padding in (" ", "\t", "\n", "\r\n", "\x0b", "\x0c"):
+            with self.subTest(padding=repr(padding)):
+                key = given_storage_key(f"{padding}{STORAGE_KEY}{padding}").value
+                self.assertEqual("s3cr3t-pässword", Opener(key).open(COREHUB_VECTOR, PASSWORD))
+        for kept in ("\xa0", "\u2003", "\u3000", "\x1c"):
+            with self.subTest(kept=repr(kept)):
+                key = given_storage_key(f"{kept}{STORAGE_KEY}\n").value
+                with self.assertRaisesRegex(SealedSecretError, "another storage key"):
+                    Opener(key).open(COREHUB_VECTOR, PASSWORD)
+
     def test_another_storage_key_does_not_open(self):
         with self.assertRaisesRegex(SealedSecretError, "another storage key"):
             Opener("another-key").open(COREHUB_VECTOR, PASSWORD)

@@ -18,6 +18,19 @@ function exportWarnings(response) {
 }
 
 /**
+ * The storage key typed for an export ('' without "Include secrets" or without a key). It decides alone the key that
+ * seals the export, and Core Hub is not asked: a key mistyped in its hidden field would seal secrets that open
+ * nowhere, so it is typed twice and an export whose two entries differ is refused (Error).
+ */
+function typedExportKey(includeSecrets, key, confirmation) {
+  if (!includeSecrets || (!key && !confirmation)) return '';
+  if (key !== confirmation) {
+    throw new Error('The two storage keys typed differ: type the same key in both fields, or leave both empty');
+  }
+  return key;
+}
+
+/**
  * Download an export by POST: the options travel in the body, and so does the storage key, never in a URL
  * (proxies and logs keep URLs). The key is sent only with "Include secrets", and the page does not keep it.
  */
@@ -1123,8 +1136,9 @@ async function checkAutomatorVersion() {
 function paraphraseImportError(raw) {
   const text = String(raw || '');
   if (/sealed/i.test(text)) {
-    return 'This backup has sealed secrets that were not opened. Enter the Core Hub storage key of the exporting '
-      + 'installation and try again, or use Customize to enter the SOURCE/TARGET passwords. The log has the details.';
+    return 'This backup has sealed secrets that were not opened. Enter the Core Hub storage key the backup was '
+      + 'sealed with (the key typed for its export, else that of the Core Hub that exported it) and try again, or use '
+      + 'Customize to enter the SOURCE/TARGET passwords. The log has the details.';
   }
   if (/masked|password|\*{3,}|agent_passwords/i.test(text)) {
     return 'This backup has masked passwords. Use Customize to enter SOURCE/TARGET passwords, then Preview and Import selected.';
@@ -1233,6 +1247,7 @@ function bindEvents() {
   const exportPipelineSelect = document.getElementById('export-pipeline-id');
   const includeSecretsCheckbox = document.getElementById('include-secrets-checkbox');
   const exportStorageKeyInput = document.getElementById('export-storage-key');
+  const exportStorageKeyConfirmInput = document.getElementById('export-storage-key-confirm');
   const importStorageKeyInput = document.getElementById('import-storage-key');
   const bulkForm = document.getElementById('bulk-form');
   const bulkPipelineSelect = document.getElementById('bulk-pipeline-id');
@@ -1854,10 +1869,13 @@ function bindEvents() {
 
   }
 
-  // The export options: the storage key goes with "Include secrets" only, in the request body.
+  // The export options: the storage key goes with "Include secrets" only, in the request body, once typed twice
+  // alike (else an Error, which the export shows instead of starting).
   const exportOptions = () => {
     const includeSecrets = includeSecretsCheckbox?.checked || false;
-    return { includeSecrets, storageKey: includeSecrets ? (exportStorageKeyInput?.value || '') : '' };
+    const storageKey = typedExportKey(includeSecrets, exportStorageKeyInput?.value || '',
+      exportStorageKeyConfirmInput?.value || '');
+    return { includeSecrets, storageKey };
   };
 
   // A download with the warnings about its secrets (masked instead of sealed, the public default key) shown where
@@ -1873,19 +1891,22 @@ function bindEvents() {
   };
 
   // Enter in a storage key field would submit its form (an export, or the entity run of the import card).
-  [exportStorageKeyInput, importStorageKeyInput].forEach((input) => input?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') event.preventDefault();
-  }));
+  [exportStorageKeyInput, exportStorageKeyConfirmInput, importStorageKeyInput].forEach(
+    (input) => input?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') event.preventDefault();
+    }));
 
   function wireExportStorageKey() {
     if (!includeSecretsCheckbox || !exportStorageKeyInput) return;
-    const label = document.getElementById('export-storage-key-label');
-    const hint = document.getElementById('export-storage-key-hint');
+    const labels = ['export-storage-key-label', 'export-storage-key-confirm-label', 'export-storage-key-hint']
+      .map((id) => document.getElementById(id));
     const toggle = () => {
       const shown = includeSecretsCheckbox.checked;
-      if (label) label.hidden = !shown;
-      if (hint) hint.hidden = !shown;
-      if (!shown) exportStorageKeyInput.value = '';
+      labels.forEach((element) => { if (element) element.hidden = !shown; });
+      if (!shown) {
+        exportStorageKeyInput.value = '';
+        if (exportStorageKeyConfirmInput) exportStorageKeyConfirmInput.value = '';
+      }
     };
     includeSecretsCheckbox.addEventListener('change', toggle);
     toggle();

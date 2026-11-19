@@ -13,6 +13,7 @@ real HTTP requests are made.
 """
 
 import io
+import shutil
 import tempfile
 import logging
 import sys
@@ -1166,6 +1167,71 @@ class ImportFullCorehubBackupTests(unittest.TestCase):
         # pipelines.zip is not present in this test ZIP
         self.assertEqual(result["pipelines"]["status"], "skipped")
 
+    def test_two_restores_at_once_each_restore_their_own_backup(self):
+        """The restore route runs in a worker thread: two restores may run at once, even within the same second.
+        Each extracts its backup into a folder of its own, so neither restores the other's files, nor deletes them
+        while the other still reads them; and both folders are gone afterwards."""
+        import threading
+
+        import automator_app.corehub as corehub
+
+        def backup(name):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as zf:
+                zf.writestr("global-configs.yaml", yaml.safe_dump({"session": {"timeout": name}}))
+                zf.writestr("webhooks.yaml", yaml.safe_dump({"webhooks": {"value": [{"id": name}]}}))
+                zf.writestr("thresholds.yaml", yaml.safe_dump({"thresholds": {"owner": name}}))
+                zf.writestr("oidc.yaml", yaml.safe_dump({"oidc_auth_url": {"url": f"https://{name}"}}))
+            return buffer.getvalue()
+
+        # Both restores have extracted their backup before either reads a file of it and sends it to Core Hub.
+        started = threading.Barrier(2, timeout=10)
+        lock = threading.Lock()
+        puts = {"tok-a": {}, "tok-b": {}}
+        first_call = set()
+
+        def fetch(path, method="GET", token=None, body=None, **kwargs):
+            with lock:
+                first = token not in first_call
+                first_call.add(token)
+            if first:
+                started.wait()
+            if method == "PUT":
+                with lock:
+                    puts[token][path] = body
+            return {}
+
+        temp_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_root, True)
+        results, errors = {}, []
+
+        def restore(token, name):
+            try:
+                results[name] = corehub.import_full_corehub_backup(
+                    token=token, base_url="http://test", use_ssl=False, skip_verify=False, zip_bytes=backup(name))
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        with mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
+                mock.patch("time.time", return_value=1_763_000_000.0), \
+                mock.patch.object(tempfile, "tempdir", temp_root):
+            threads = [threading.Thread(target=restore, args=("tok-a", "a")),
+                       threading.Thread(target=restore, args=("tok-b", "b"))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+
+        self.assertEqual([], errors)
+        for token, name in (("tok-a", "a"), ("tok-b", "b")):
+            with self.subTest(restore=name):
+                self.assertEqual({"timeout": name}, puts[token]["/global-config/session"])
+                self.assertEqual([{"id": name}], puts[token]["/global-config/webhooks"])
+                self.assertEqual({"owner": name}, puts[token]["/global-config/thresholds"])
+                self.assertEqual({"url": f"https://{name}"}, puts[token]["/oidc/auth-url"])
+                self.assertEqual("restored", results[name]["thresholds"]["thresholds"]["status"])
+        self.assertEqual([], list(Path(temp_root).iterdir()), "each restore removes its own folder")
+
 
 class FetchGlobalNotificationConfigTests(unittest.TestCase):
     """Verify fetch_global_notification_config fetches SMTP with include_secrets."""
@@ -1379,9 +1445,8 @@ class ExportGlobalConfigYamlTests(unittest.TestCase):
             }
             return routes.get(path, {})
 
-        import export_secrets
-
-        # This Core Hub cannot seal (it answers the seal probe with nothing) and the Automator has no storage key.
+        # This Core Hub cannot seal (it answers the seal probe with nothing) and no storage key is given for the
+        # export (a key configured on the Automator would not seal it either).
         with mock.patch.object(corehub, "fetch_pipeline_entities", return_value=entities), \
              mock.patch.object(corehub, "build_entities_maps", return_value={"ent-DRIVERS": entities[0]}), \
              mock.patch.object(corehub, "fetch_groups_map", return_value=({}, {}, {})), \
@@ -1389,7 +1454,6 @@ class ExportGlobalConfigYamlTests(unittest.TestCase):
              mock.patch.object(corehub, "infer_agent_schema_types", return_value=("SQL", "SQL")), \
              mock.patch.object(corehub, "enrich_null_column_types_from_discovery", return_value=0), \
              mock.patch.object(corehub, "_load_agent_type_catalog", return_value={"mssql": "RDBMS"}), \
-             mock.patch.object(export_secrets, "resolve_storage_key", return_value=None), \
              mock.patch.object(corehub, "fetch_core_hub", side_effect=fake_fetch):
             text = corehub.export_pipeline_yaml(
                 token="tok", base_url="http://test", pipeline_id="pipe",

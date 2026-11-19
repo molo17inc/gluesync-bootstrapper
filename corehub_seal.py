@@ -18,7 +18,8 @@
 #
 # Copyright (C) 2025 MOLO17. All rights reserved.
 
-"""CoreHub as the sealer and opener of the ``enc:v1:`` secrets, for an Automator that has no storage key.
+"""CoreHub as the sealer and opener of the ``enc:v1:`` secrets, for an export or an import given no storage key (the
+key configured on the Automator never seals an export: see ``export_secrets``).
 
 A CoreHub 2.3.2 or later seals secrets for a SUPER_ADMIN (``POST /metadata/secrets/seal``) and opens the sealed
 values it receives on the agent credentials, specific configuration, SMTP and OIDC PUTs. Whether it does is asked once
@@ -100,7 +101,7 @@ def seal_support(token: str, fetch: Optional[FetchFn] = None) -> str:
     """Whether the CoreHub in use seals and opens secrets for ``token``: SEALS, NOT_SUPER_ADMIN, UNSUPPORTED, or
     UNREACHABLE when it gave no definite answer (asked again next time)."""
     fetch = fetch or commons.fetch_core_hub
-    base_url = getattr(commons.core_hub_client, "base_url", commons.CORE_HUB_URL)
+    base_url = getattr(commons.active_core_hub_client(), "base_url", commons.CORE_HUB_URL)
     key = (str(base_url), hashlib.sha256(str(token or "").encode("utf-8")).hexdigest(), fetch)
     if key in _SEAL_SUPPORT_BY_HUB:
         return _SEAL_SUPPORT_BY_HUB[key]

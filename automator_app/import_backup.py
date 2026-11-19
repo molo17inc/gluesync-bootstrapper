@@ -35,9 +35,10 @@ only read) and exits 1 when the preview finds a problem.
 The Core Hub password is read from the environment (``--password-env``, default GS_COREHUB_PASSWORD), never
 from a flag. Agent passwords come from ``GS_IMPORT_AGENT_PASSWORD_<TAG>`` (see agent_overrides.py).
 
-Sealed secrets (``enc:v1:``, an export "with secrets") are opened with the storage key of the Core Hub that made
-the backup: the variable ``--storage-key-env`` names, else GLUESYNC_STORAGE_KEY, else the storageKey of
-bootstrap-core-hub.json (utils/storage_key.py); never from a flag. Whoever runs this command has that key, so it is
+Sealed secrets (``enc:v1:``, an export "with secrets") are opened with the storage key the backup was sealed with
+(the key typed for its export, else the one of the Core Hub that exported it): the variable ``--storage-key-env``
+names, else GLUESYNC_STORAGE_KEY, else the storageKey of bootstrap-core-hub.json (utils/storage_key.py); never from a
+flag. Whoever runs this command has that key, so it is
 handed to the import as the key of this job, whatever the Core Hub user's role (it is never copied into the
 environment the plan's passwordRef reads). This is the only path where the configured key opens anything: the web UI
 and the API open sealed secrets only with a key given with the request. Without it a Core Hub 2.3.2 or later opens them for a SUPER_ADMIN;
@@ -67,8 +68,9 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--password-env", default="GS_COREHUB_PASSWORD",
                         help="environment variable holding the Core Hub password (default GS_COREHUB_PASSWORD)")
     parser.add_argument("--storage-key-env", metavar="NAME",
-                        help="environment variable holding the storage key of the Core Hub that made the backup, "
-                             "to open its sealed secrets (default: GLUESYNC_STORAGE_KEY, else the storageKey of "
+                        help="environment variable holding the storage key the backup was sealed with (the key "
+                             "typed for its export, else the one of the Core Hub that exported it), to open its "
+                             "sealed secrets (default: GLUESYNC_STORAGE_KEY, else the storageKey of "
                              "bootstrap-core-hub.json)")
     parser.add_argument("--use-ssl", action=argparse.BooleanOptionalAction, default=None,
                         help="talk to Core Hub over HTTPS (default: when --base-url starts with https://)")
@@ -167,11 +169,11 @@ def _storage_key(args: argparse.Namespace) -> tuple[bool, Any]:
     """``(ok, key)``: the storage key to open the sealed secrets with, as a ``utils.storage_key.StorageKey`` (None
     without one): the variable ``--storage-key-env`` names, else the configured one. Not ok (after saying so) when
     that variable is not set. The key itself is never printed, nor copied into the environment."""
-    from utils.storage_key import StorageKey, configured_storage_key  # pylint: disable=import-outside-toplevel
+    from utils.storage_key import StorageKey, configured_storage_key, strip_key  # pylint: disable=import-outside-toplevel
 
     if not args.storage_key_env:
         return True, configured_storage_key()
-    key = (os.getenv(args.storage_key_env) or "").strip()
+    key = strip_key(os.getenv(args.storage_key_env) or "")
     if not key:
         print(f"Set the Core Hub storage key in ${args.storage_key_env}", file=sys.stderr)
         return False, None

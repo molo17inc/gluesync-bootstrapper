@@ -1260,3 +1260,9 @@ body.is-authenticated #auth-card {
 .gs1-report tr.gs1-existing td:first-child {
   box-shadow: inset 3px 0 0 var(--warn);
 }
+
+/* A secret typed in a text field that must not be a password field (the confirmation of the export's storage key):
+   shown as dots, as a password field would. */
+.masked-text {
+  -webkit-text-security: disc;
+}

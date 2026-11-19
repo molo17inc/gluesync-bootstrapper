@@ -4,8 +4,9 @@
 - utils/storage_key.py: where the storage key comes from, never shown;
 - corehub_seal.py: the capability probe of POST /metadata/secrets/seal (cached) and the batched seal call;
 - export_secrets.py and the exports of automator_app/corehub.py: every secret is masked without "Include secrets";
-  with it CoreHub seals them (one call per written file), else the Automator seals them with the storage key, else
-  they are masked and the archive says why. Never in clear text.
+  with it a storage key given for the export seals them here (CoreHub is not asked), else CoreHub seals them (one
+  call per written file), else they are masked and the archive says why. The key configured on the Automator never
+  seals. Never in clear text, but for the webhooks of a full CoreHub backup, which the export warns about.
 """
 
 import base64
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -36,7 +38,7 @@ import export_secrets  # noqa: E402
 from fake_corehub import _refusal  # noqa: E402
 from utils import storage_key  # noqa: E402
 from utils.sealed_secrets import Opener, is_sealed, open_sealed  # noqa: E402
-from utils.storage_key import DEFAULT_STORAGE_KEY, StorageKey, resolve_storage_key  # noqa: E402
+from utils.storage_key import DEFAULT_STORAGE_KEY, StorageKey  # noqa: E402
 
 STORAGE_KEY = "a-storage-key-of-its-own"
 MASKED = "*******"
@@ -124,17 +126,30 @@ def _fake_sealed(field):
 class FakeHub:
     """The CoreHub routes an export reads, and the seal route as a CoreHub of ``seal`` kind answers it:
     ``seals`` (2.3.2+, SUPER_ADMIN), ``forbidden`` (403), ``missing`` (404), ``html`` (an older one's UI page),
-    ``broken`` (seals nothing: the probe answers, the seal call fails with 500)."""
+    ``broken`` (seals nothing: the probe answers, the seal call fails with 500), ``unreachable`` (every seal request,
+    the probe too, fails with 502). ``fails_from`` (with ``seals``): the
+    seal call with values, counted from 1, from which every one fails (500): a failure in the middle of an export.
+    ``webhooks``: what GET /global-config/webhooks answers (CoreHub's list), None for nothing to export.
+    ``deliveries``: what GET /global-config/webhooks/delivery-logs and /dead-letters answer (CoreHub's lists of
+    WebhookDeliveryLogDto), None for nothing to export."""
 
-    def __init__(self, seal="seals", default_key=False):
+    def __init__(self, seal="seals", default_key=False, fails_from=None, webhooks=None, deliveries=None):
         self.seal = seal
         self.default_key = default_key
+        self.fails_from = fails_from
+        self.webhooks = webhooks
+        self.deliveries = deliveries
         self.seal_bodies = []
         self.oidc_params = []
 
     def __call__(self, path, method="GET", token=None, body=None, params=None, **kwargs):
         if path == SEAL_PATH:
             return self._seal(body)
+        if path == "/global-config/webhooks" and self.webhooks is not None:
+            return self.webhooks
+        if path in ("/global-config/webhooks/delivery-logs", "/global-config/webhooks/dead-letters") \
+                and self.deliveries is not None:
+            return self.deliveries
         if path == "/global-config/smtp":
             revealed = params == {"include_secrets": "true"}
             return {"smtpServer": "smtp.example.com", "username": "mailer",
@@ -158,7 +173,10 @@ class FakeHub:
             raise _refusal(SEAL_PATH, "Not Found", 404, "POST")
         if self.seal == "html":
             return HTML_PAGE
-        if self.seal == "broken" and body["values"]:
+        if self.seal == "unreachable":
+            raise _refusal(SEAL_PATH, "Bad Gateway", 502, "POST")
+        failing = self.seal == "broken" or (self.fails_from is not None and len(self.value_calls()) >= self.fails_from)
+        if failing and body["values"]:
             # an answer that quotes the request: it must never reach a warning
             raise _refusal(SEAL_PATH, json.dumps(body), 500, "POST")
         return {"values": [{"field": item["field"], "value": _fake_sealed(item["field"])} for item in body["values"]],
@@ -207,7 +225,9 @@ def _isolated_key_sources(test, **environment):
     test.addCleanup(patcher.stop)
     for name in KEY_SOURCES:
         os.environ.pop(name, None)
-    os.environ[storage_key.BOOTSTRAP_FILE_ENV] = os.path.join(tempfile.mkdtemp(), "missing.json")
+    directory = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, directory, True)
+    os.environ[storage_key.BOOTSTRAP_FILE_ENV] = os.path.join(directory, "missing.json")
     os.environ.update(environment)
 
 
@@ -250,19 +270,20 @@ class _ExportCase(unittest.TestCase):
             mock.patch.object(corehub, "fetch_core_hub", side_effect=hub),
         ]
 
-    def _export(self, hub, include_secrets, kind="pipeline"):
+    def _export(self, hub, include_secrets, kind="pipeline", storage_key=None, warnings=None):
+        """The texts of an export; ``storage_key``: a key given for it; ``warnings``: gets what it warns about."""
         import automator_app.corehub as corehub
 
         exports = {
             "pipeline": lambda: corehub.export_pipeline_full_backup(
                 token="tok", base_url="http://test", pipeline_id="pipe", use_ssl=False, skip_verify=False,
-                include_secrets=include_secrets),
+                include_secrets=include_secrets, storage_key=storage_key, warnings=warnings),
             "all": lambda: corehub.export_all_pipelines_yaml(
                 token="tok", base_url="http://test", use_ssl=False, skip_verify=False,
-                include_secrets=include_secrets),
+                include_secrets=include_secrets, storage_key=storage_key, warnings=warnings),
             "full": lambda: corehub.export_full_corehub_backup(
                 token="tok", base_url="http://test", use_ssl=False, skip_verify=False,
-                include_secrets=include_secrets),
+                include_secrets=include_secrets, storage_key=storage_key, warnings=warnings),
         }
         patches = self._patches(hub)
         for patcher in patches:
@@ -406,69 +427,68 @@ class RemoteSealTests(_ExportCase):
         texts = self._export(FakeHub(default_key=True), include_secrets=True, kind="all")
         self.assertIn(export_secrets.DEFAULT_KEY_WARNING, texts[export_secrets.WARNINGS_FILE_NAME])
 
-    def test_a_failed_seal_call_masks_with_a_warning_that_quotes_nothing(self):
-        texts = self._export(FakeHub(seal="broken"), include_secrets=True)
-
-        self.assertNoClearSecret(texts)
-        self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
-        headers = self.agents_of(texts)["tgt-agent"]["courier"]["collections"][0]["endpoints"][0]["headers"]
-        self.assertEqual(HEADER_MASK, headers[1]["valueTemplate"], "a header falls back to the Courier mask")
-        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
-        self.assertIn("Core Hub did not seal 13 secret(s)", warnings)
-        self.assertIn("Core Hub answered 500", warnings)
-
-    def test_a_failed_seal_call_falls_back_to_the_configured_storage_key(self):
-        """Core Hub said it seals, then a seal call failed: the Automator seals with the key it has rather than
-        mask, and says what happened."""
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
+    def test_a_failed_seal_call_masks_the_rest_with_a_warning_that_quotes_nothing(self):
         hub = FakeHub(seal="broken")
         texts = self._export(hub, include_secrets=True)
 
         self.assertNoClearSecret(texts)
-        self.assertEqual(1, len(hub.value_calls()), "after a failed call the rest of the export is sealed here")
-        opener = Opener(STORAGE_KEY)
-        source = self.agents_of(texts)["src-agent"]
-        self.assertEqual("host-pass-1", opener.open(source["hostCredentials"]["password"], "hostCredentials.password"))
-        self.assertEqual("smtp-pass-12", opener.open(self.smtp_password_of(texts), "smtp.password"))
-        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
-        self.assertIn("Core Hub did not seal 13 secret(s)", warnings)
-        self.assertIn("Core Hub answered 500", warnings)
-        self.assertIn("The Automator sealed them, and the rest of this export, with the storage key configured on "
-                      "the Automator instead", warnings)
-        self.assertNotIn("masked instead", warnings)
-        self.assertNotIn(export_secrets.GIVEN_KEY_NOTE, warnings)
-        self.assertNotIn(STORAGE_KEY, warnings)
-
-    def test_a_failed_seal_call_falls_back_to_a_key_given_for_the_export(self):
-        writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY,
-                                                         fetch=FakeHub(seal="broken"))
-        self.assertEqual(export_secrets.REMOTE, writer.mode)
-        batch = writer.batch()
-        smtp = batch.resolve(export_secrets.write_smtp_password({"password": "smtp-pass-12"}, batch))
-
-        self.assertEqual("smtp-pass-12", Opener(STORAGE_KEY).open(smtp["password"], "smtp.password"))
-        self.assertIn("with the storage key given for this export instead", writer.warnings[0])
-        self.assertIn(export_secrets.GIVEN_KEY_NOTE, writer.warnings)
-
-    def test_a_failed_seal_call_masks_when_the_automator_cannot_seal(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        with mock.patch.object(export_secrets.sealed_secrets, "crypto_available", return_value=False):
-            texts = self._export(FakeHub(seal="broken"), include_secrets=True)
-        self.assertNoClearSecret(texts)
+        self.assertEqual(1, len(hub.value_calls()), "after a failed call nothing more is sent to be sealed")
         self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
-        self.assertIn("which are masked instead", _named(texts, export_secrets.WARNINGS_FILE_NAME))
+        headers = self.agents_of(texts)["tgt-agent"]["courier"]["collections"][0]["endpoints"][0]["headers"]
+        self.assertEqual(HEADER_MASK, headers[1]["valueTemplate"], "a header falls back to the Courier mask")
+        self.assertEqual(MASKED, self.smtp_password_of(texts), "the file after the failed call is masked too")
+        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
+        # The 13 secrets of agents-config.yaml, then the SMTP password of global-config.yaml.
+        self.assertIn(export_secrets.failed_seal_warning(14, "Core Hub answered 500"), warnings)
+        self.assertIn("Core Hub did not seal 14 secret(s) of this export, which are masked instead", warnings)
+
+    def test_a_seal_call_failing_mid_export_masks_the_rest_never_sealed_with_the_configured_key(self):
+        """Core Hub sealed the first file, then a seal call failed: that call's secrets and every one after them are
+        masked, even with a storage key configured on the Automator, and the export says so."""
+        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
+        hub = FakeHub(fails_from=2)
+        warnings = []
+        texts = self._export(hub, include_secrets=True, kind="full", warnings=warnings)
+
+        self.assertNoClearSecret(texts)
+        self.assertEqual(2, len(hub.value_calls()), "smtp.yaml sealed, oidc.yaml failed, then nothing is sent")
+        self.assertEqual(_fake_sealed("smtp.password"), self.smtp_password_of(texts, "smtp.yaml"))
+        self.assertEqual("", yaml.safe_load(texts["oidc.yaml"])["oidc_configuration"]["clientSecret"])
+        self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
+        self.assertEqual(MASKED, self.smtp_password_of(texts, "pipelines/global-config.yaml"))
+        everything = " ".join(texts.values())
+        self.assertEqual(1, everything.count("enc:v1:"), "nothing is sealed with the configured key")
+        self.assertIn(_fake_sealed("smtp.password"), everything)
+        # oidc.yaml's client secret, the 13 secrets of agents-config.yaml and the SMTP password of global-config.yaml
+        failed = export_secrets.failed_seal_warning(15, "Core Hub answered 500")
+        self.assertIn(failed, warnings)
+        self.assertIn(failed, texts[export_secrets.WARNINGS_FILE_NAME])
+        self.assertNotIn("configured", " ".join(warnings))
+        self.assertNotIn(export_secrets.GIVEN_KEY_NOTE, warnings)
+        self.assertNotIn(STORAGE_KEY, " ".join(texts.values()))
+
+    def test_a_writer_whose_seal_call_failed_asks_core_hub_no_more(self):
+        fetch = mock.Mock(side_effect=_refusal(SEAL_PATH, "boom", 502, "POST"))
+        writer = export_secrets.SecretWriter.sealing_on_corehub("tok", fetch=fetch)
+        for _ in range(3):
+            batch = writer.batch()
+            smtp = batch.resolve(export_secrets.write_smtp_password({"password": "smtp-pass-12"}, batch))
+            self.assertEqual(MASKED, smtp["password"])
+        self.assertEqual(1, fetch.call_count)
+        self.assertEqual(export_secrets.REMOTE, writer.mode)
+        self.assertEqual([export_secrets.failed_seal_warning(3, "Core Hub answered 502")], writer.warnings)
 
 
 class LocalSealTests(_ExportCase):
-    """With "Include secrets", a CoreHub that cannot seal, and a storage key: the Automator seals them itself."""
+    """With "Include secrets" and a storage key given for the export: the Automator seals them itself, with that key,
+    and CoreHub is not asked to seal, not even whether it can."""
 
     def test_sealed_values_open_back_with_the_storage_key_where_they_were_written(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        hub = FakeHub(seal="missing")
-        texts = self._export(hub, include_secrets=True)
+        hub = FakeHub()  # one that seals: it is not asked to
+        texts = self._export(hub, include_secrets=True, storage_key=STORAGE_KEY)
 
         self.assertNoClearSecret(texts)
-        self.assertEqual([], hub.value_calls(), "nothing goes to a CoreHub that cannot seal")
+        self.assertEqual([], hub.seal_bodies, "no seal call, not even the probe")
         opener = Opener(STORAGE_KEY)
         agents = self.agents_of(texts)
         source = agents["src-agent"]
@@ -488,26 +508,44 @@ class LocalSealTests(_ExportCase):
         self.assertEqual(HEADER_MASK, headers[2]["valueTemplate"])
         self.assertEqual("smtp-pass-12", opener.open(self.smtp_password_of(texts), "smtp.password"))
         # The fixtures hold a <hidden> custom secret and a header Core Hub masked: not shown, so nobody seals them.
-        self.assertIn("Core Hub did not show 2 secret(s) to this user", _named(texts, export_secrets.WARNINGS_FILE_NAME))
+        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
+        self.assertIn("Core Hub did not show 2 secret(s) to this user", warnings)
+        self.assertIn(export_secrets.GIVEN_KEY_NOTE, warnings)
+
+    def test_a_key_given_for_the_export_seals_here_and_core_hub_is_never_asked(self):
+        """A SUPER_ADMIN who types another installation's key to move pipelines there gets values that open with that
+        key, not values Core Hub sealed with its own: Core Hub is not asked to seal, whatever it supports."""
+        for seal in ("seals", "missing", "forbidden", "broken"):
+            with self.subTest(seal=seal):
+                fetch = mock.Mock(side_effect=FakeHub(seal=seal))
+                writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY, fetch=fetch)
+                batch = writer.batch()
+                smtp = batch.resolve(export_secrets.write_smtp_password({"password": "smtp-pass-12"}, batch))
+
+                self.assertEqual(export_secrets.LOCAL, writer.mode)
+                self.assertEqual("smtp-pass-12", Opener(STORAGE_KEY).open(smtp["password"], "smtp.password"))
+                fetch.assert_not_called()
+                self.assertEqual([export_secrets.GIVEN_KEY_NOTE], writer.warnings)
 
     def test_the_oidc_client_secret_of_the_full_backup_opens_back_with_the_key(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        texts = self._export(FakeHub(seal="missing"), include_secrets=True, kind="full")
+        hub = FakeHub()
+        texts = self._export(hub, include_secrets=True, kind="full", storage_key=STORAGE_KEY)
         self.assertNoClearSecret(texts)
+        self.assertEqual([], hub.seal_bodies)
         secret = yaml.safe_load(texts["oidc.yaml"])["oidc_configuration"]["clientSecret"]
         self.assertEqual("oidc-secret-13", Opener(STORAGE_KEY).open(secret, "oidc.clientSecret"))
 
     def test_one_export_shares_one_salt(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        texts = self._export(FakeHub(seal="html"), include_secrets=True)
+        texts = self._export(FakeHub(seal="html"), include_secrets=True, storage_key=STORAGE_KEY)
         host = self.agents_of(texts)["src-agent"]["hostCredentials"]
         salts = {host[key].split(":")[3] for key in ("password", "trustStorePassword", "connectionString")}
         salts.add(self.smtp_password_of(texts).split(":")[3])
         self.assertEqual(1, len(salts))
 
-    def test_a_key_given_for_the_export_is_named_in_its_note_and_the_configured_one_is_not(self):
+    def test_a_key_given_for_the_export_is_named_in_its_note_and_the_configured_one_never_seals(self):
         """A key typed for one export may not be Core Hub's: the export says that its values open only with exactly
-        that key, without a word about the key itself (no fingerprint, no comparison with the configured key)."""
+        that key, without a word about the key itself (no fingerprint, no comparison with any other key). The key
+        configured on the Automator never seals: without a key given, the export is Core Hub's to seal, or masked."""
         writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY,
                                                          fetch=FakeHub(seal="missing"))
         self.assertEqual(export_secrets.LOCAL, writer.mode)
@@ -516,12 +554,15 @@ class LocalSealTests(_ExportCase):
         self.assertNotIn(STORAGE_KEY, export_secrets.GIVEN_KEY_NOTE)
 
         _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        for given in (None, ""):
+        for given in (None, "", " \n"):
             with self.subTest(given=given):
+                corehub_seal.reset_seal_support_cache()
                 writer = export_secrets.secret_writer_for_export("tok", True, storage_key=given,
                                                                  fetch=FakeHub(seal="missing"))
-                self.assertEqual(export_secrets.LOCAL, writer.mode)
-                self.assertEqual([], writer.warnings, "the configured key gets no note")
+                self.assertEqual(export_secrets.MASK, writer.mode)
+                self.assertEqual([export_secrets.not_sealed_warning(corehub_seal.UNSUPPORTED)], writer.warnings)
+                writer = export_secrets.secret_writer_for_export("tok", True, storage_key=given, fetch=FakeHub())
+                self.assertEqual(export_secrets.REMOTE, writer.mode)
 
     def test_the_archive_carries_the_note_of_a_key_given_for_it(self):
         import automator_app.corehub as corehub
@@ -549,11 +590,24 @@ class LocalSealTests(_ExportCase):
                 smtp = batch.resolve(export_secrets.write_smtp_password({"password": "smtp-pass-12"}, batch))
                 self.assertEqual("smtp-pass-12", Opener(STORAGE_KEY).open(smtp["password"], "smtp.password"))
 
-    def test_the_public_default_key_is_warned_about(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=DEFAULT_STORAGE_KEY)
-        texts = self._export(FakeHub(seal="missing"), include_secrets=True)
+    def test_the_public_default_key_typed_for_the_export_is_warned_about(self):
+        texts = self._export(FakeHub(seal="missing"), include_secrets=True, storage_key=DEFAULT_STORAGE_KEY)
         self.assertTrue(is_sealed(self.agents_of(texts)["src-agent"]["hostCredentials"]["password"]))
-        self.assertIn(export_secrets.DEFAULT_KEY_WARNING, _named(texts, export_secrets.WARNINGS_FILE_NAME))
+        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
+        self.assertIn(export_secrets.DEFAULT_KEY_WARNING, warnings)
+        self.assertIn(export_secrets.GIVEN_KEY_NOTE, warnings)
+
+    def test_the_configured_key_is_neither_used_nor_told_about_even_when_it_is_the_public_default(self):
+        """A caller of the web app could otherwise learn from the warnings whether the configured key is the public
+        default one (and have chosen texts sealed with it)."""
+        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=DEFAULT_STORAGE_KEY)
+        warnings = []
+        texts = self._export(FakeHub(seal="missing"), include_secrets=True, warnings=warnings)
+        self.assertNoClearSecret(texts)
+        self.assertNotIn("enc:v1:", " ".join(texts.values()))
+        self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
+        self.assertNotIn(export_secrets.DEFAULT_KEY_WARNING, warnings)
+        self.assertEqual([export_secrets.not_sealed_warning(corehub_seal.UNSUPPORTED)], warnings)
 
 
 class NothingSealsTests(_ExportCase):
@@ -569,7 +623,37 @@ class NothingSealsTests(_ExportCase):
                 self.assertEqual(MASKED, self.smtp_password_of(texts))
                 warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
                 self.assertIn("Gluesync 2.3.2 or later", warnings)
-                self.assertIn("the Automator has no storage key", warnings)
+                self.assertIn(export_secrets.NO_KEY_GIVEN, warnings)
+                self.assertIn("Core Hub storage key\" field of the Export card", warnings)
+
+    def test_a_core_hub_that_cannot_seal_masks_even_with_a_key_configured_on_the_automator(self):
+        """No key given and a Core Hub that does not seal: masked with the warning, never sealed with the key of
+        GLUESYNC_STORAGE_KEY or bootstrap-core-hub.json."""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        bootstrap = os.path.join(directory, "bootstrap-core-hub.json")
+        with open(bootstrap, "w", encoding="utf-8") as handle:
+            json.dump({"storageKey": STORAGE_KEY}, handle)
+        configured = ({storage_key.STORAGE_KEY_ENV: STORAGE_KEY}, {storage_key.BOOTSTRAP_FILE_ENV: bootstrap})
+        for environment in configured:
+            for seal, support in (("missing", corehub_seal.UNSUPPORTED), ("forbidden", corehub_seal.NOT_SUPER_ADMIN),
+                                  ("unreachable", corehub_seal.UNREACHABLE)):
+                with self.subTest(environment=sorted(environment), seal=seal):
+                    _isolated_key_sources(self, **environment)
+                    self.assertIsNotNone(storage_key.configured_storage_key())
+                    corehub_seal.reset_seal_support_cache()
+                    hub = FakeHub(seal=seal)
+                    warnings = []
+                    with mock.patch.object(storage_key, "configured_storage_key",
+                                           side_effect=AssertionError("the configured key is never looked up")):
+                        texts = self._export(hub, include_secrets=True, warnings=warnings)
+
+                    self.assertNoClearSecret(texts)
+                    self.assertNotIn("enc:v1:", " ".join(texts.values()))
+                    self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
+                    self.assertEqual(MASKED, self.smtp_password_of(texts))
+                    self.assertEqual([export_secrets.not_sealed_warning(support)], warnings)
+                    self.assertIn(warnings[0], _named(texts, export_secrets.WARNINGS_FILE_NAME))
 
     def test_a_user_who_is_not_super_admin_is_told_so(self):
         texts = self._export(FakeHub(seal="forbidden"), include_secrets=True, kind="full")
@@ -580,12 +664,17 @@ class NothingSealsTests(_ExportCase):
         self.assertNotIn("GLUESYNC_STORAGE_KEY", warnings, "no storage key shows a secret Core Hub keeps from a user")
         self.assertNotIn(f"pipelines/{export_secrets.WARNINGS_FILE_NAME}", texts, "the full backup lists them once")
 
-    def test_a_key_without_aes_gcm_is_of_no_use(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
+    def test_a_key_given_without_aes_gcm_masks_and_does_not_ask_core_hub_instead(self):
+        """Core Hub would seal with its own key, which may not be the one typed (the user means that one)."""
+        hub = FakeHub()
         with mock.patch.object(export_secrets.sealed_secrets, "crypto_available", return_value=False):
-            texts = self._export(FakeHub(seal="missing"), include_secrets=True)
+            texts = self._export(hub, include_secrets=True, storage_key=STORAGE_KEY)
         self.assertNoClearSecret(texts)
-        self.assertIn("'cryptography' package is missing", _named(texts, export_secrets.WARNINGS_FILE_NAME))
+        self.assertEqual([], hub.seal_bodies)
+        self.assertEqual(MASKED, self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
+        warnings = _named(texts, export_secrets.WARNINGS_FILE_NAME)
+        self.assertIn(export_secrets.CANNOT_SEAL_WITH_GIVEN_KEY, warnings)
+        self.assertIn("'cryptography' package is missing", warnings)
 
     def test_the_entities_yaml_says_why_in_comments(self):
         import automator_app.corehub as corehub
@@ -609,8 +698,8 @@ class WithheldTests(_ExportCase):
     so instead of passing for one with secrets."""
 
     def test_a_user_who_is_not_super_admin_with_a_key_is_told_how_many_secrets_are_masked(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        writer = export_secrets.secret_writer_for_export("tok", True, fetch=FakeHub(seal="forbidden"))
+        writer = export_secrets.secret_writer_for_export("tok", True, storage_key=STORAGE_KEY,
+                                                         fetch=FakeHub(seal="forbidden"))
         self.assertEqual(export_secrets.LOCAL, writer.mode)
         entry = {"agentType": "SOURCE", "agentTag": "mssql", "agentId": "a",
                  "hostCredentials": {"password": "<hidden>", "trustStorePassword": "<hidden>",
@@ -626,8 +715,8 @@ class WithheldTests(_ExportCase):
         self.assertEqual(HEADER_MASK, agent["courier"]["collections"][0]["endpoints"][0]["headers"][0]["valueTemplate"])
         self.assertEqual(MASKED, smtp["password"])
         self.assertTrue(is_sealed(agent["hostCredentials"]["connectionString"]), "what Core Hub showed is sealed")
-        self.assertEqual([export_secrets.withheld_warning(5)], writer.warnings)
-        self.assertIn("export signed in as a SUPER_ADMIN", writer.warnings[0])
+        self.assertEqual([export_secrets.GIVEN_KEY_NOTE, export_secrets.withheld_warning(5)], writer.warnings)
+        self.assertIn("export signed in as a SUPER_ADMIN", writer.warnings[1])
 
     def test_the_count_adds_up_over_the_files_of_one_export(self):
         writer = export_secrets.SecretWriter.sealing_on_corehub("tok", fetch=mock.Mock(side_effect=AssertionError))
@@ -643,10 +732,199 @@ class WithheldTests(_ExportCase):
         self.assertEqual([], writer.warnings)
 
     def test_the_full_backup_lists_them_in_its_warnings(self):
-        _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=STORAGE_KEY)
-        texts = self._export(FakeHub(seal="forbidden"), include_secrets=True, kind="full")
+        texts = self._export(FakeHub(seal="forbidden"), include_secrets=True, kind="full", storage_key=STORAGE_KEY)
         self.assertNoClearSecret(texts)
         self.assertIn("Core Hub did not show 2 secret(s) to this user", texts[export_secrets.WARNINGS_FILE_NAME])
+
+
+# CoreHub's GET /global-config/webhooks: a list of WebhookConfigurationDto, one with a signing secret and custom
+# headers (3 secrets in clear), one with none.
+WEBHOOKS = [
+    {"id": "w1", "name": "ops", "webhookUrl": "https://hooks.example/ops", "webhookSecret": "hook-signing-14",
+     "enabled": True, "customHeaders": {"Authorization": "Bearer hook-token-15", "X-Team": "ops"}},
+    {"id": "w2", "name": "audit", "webhookUrl": "https://hooks.example/audit", "webhookSecret": None, "enabled": True,
+     "customHeaders": {}},
+]
+WEBHOOK_SECRETS = ("hook-signing-14", "Bearer hook-token-15")
+NO_SECRET_WEBHOOKS = [
+    {"id": "w3", "name": "plain", "webhookUrl": "https://hooks.example/plain", "webhookSecret": "",
+     "customHeaders": {"X-Empty": ""}},
+    {"id": "w4", "name": "bare", "webhookUrl": "https://hooks.example/bare"},
+]
+
+
+class WebhookSecretsTests(_ExportCase):
+    """The exception to "never in clear": webhooks.yaml of a full CoreHub backup holds the webhook signing secrets and
+    custom header values as CoreHub gives them, with or without "Include secrets", since CoreHub's webhook PUT can
+    restore them neither sealed nor masked. The export warns whenever it holds one."""
+
+    def _full(self, include_secrets, webhooks, **hub):
+        warnings = []
+        texts = self._export(FakeHub(webhooks=webhooks, **hub), include_secrets=include_secrets, kind="full",
+                             warnings=warnings)
+        return texts, warnings
+
+    def test_webhook_secrets_are_kept_for_the_restore_and_warned_about(self):
+        expected = export_secrets.webhooks_in_clear_warning(3)
+        for include_secrets in (False, True):
+            with self.subTest(include_secrets=include_secrets):
+                corehub_seal.reset_seal_support_cache()
+                texts, warnings = self._full(include_secrets, WEBHOOKS)
+
+                self.assertEqual(WEBHOOKS, yaml.safe_load(texts["webhooks.yaml"])["webhooks"]["value"],
+                                 "written as Core Hub gave them: the restore PUTs them back as they are")
+                self.assertIn(expected, warnings)
+                self.assertIn(expected, texts[export_secrets.WARNINGS_FILE_NAME])
+                self.assertIn("webhooks.yaml carries 3 webhook secret(s) in clear", expected)
+                for secret in WEBHOOK_SECRETS:
+                    self.assertNotIn(secret, expected, "the warning quotes no secret")
+                self.assertNoClearSecret(texts)
+
+    def test_a_webhook_whose_url_carries_a_credential_is_warned_about(self):
+        """A webhook with no signing secret and no header, whose URL holds the credential (a password, a token in the
+        query string): the backup still holds a credential in clear."""
+        webhooks = [{"id": "w5", "name": "token-in-url", "webhookUrl": "https://hooks.example.test/in?token=url-tok-16",
+                     "webhookSecret": None, "customHeaders": {}}]
+        for include_secrets in (False, True):
+            with self.subTest(include_secrets=include_secrets):
+                corehub_seal.reset_seal_support_cache()
+                texts, warnings = self._full(include_secrets, webhooks)
+                expected = export_secrets.webhooks_in_clear_warning(1)
+                self.assertIn(expected, warnings)
+                self.assertIn(expected, texts[export_secrets.WARNINGS_FILE_NAME])
+                self.assertNotIn("url-tok-16", expected)
+
+    def test_the_warning_of_the_json_answer_names_no_file(self):
+        """GET /api/export/webhooks answers JSON: no webhooks.yaml, no backup, no "Include secrets"."""
+        answer = export_secrets.webhooks_in_clear_warning(3, in_backup=False)
+        self.assertIn("These webhooks carry 3 secret(s) in clear", answer)
+        for word in (export_secrets.WEBHOOKS_FILE_NAME, "backup", "Include secrets"):
+            self.assertNotIn(word, answer)
+        self.assertIn("this backup", export_secrets.webhooks_in_clear_warning(3))
+
+    def test_no_warning_without_webhooks_or_without_a_secret_in_them(self):
+        for include_secrets in (False, True):
+            for webhooks in ([], NO_SECRET_WEBHOOKS, None):
+                with self.subTest(include_secrets=include_secrets, webhooks=webhooks):
+                    corehub_seal.reset_seal_support_cache()
+                    texts, warnings = self._full(include_secrets, webhooks)
+                    self.assertFalse([w for w in warnings if "webhook" in w], warnings)
+                    if not include_secrets:
+                        self.assertNotIn(export_secrets.WARNINGS_FILE_NAME, texts, "nothing to warn about")
+
+    def test_the_restore_puts_back_the_webhooks_with_their_secrets(self):
+        import automator_app.corehub as corehub
+
+        texts, _ = self._full(False, WEBHOOKS)
+        puts = {}
+
+        def fetch(path, method="GET", token=None, body=None, **kwargs):
+            if method == "PUT":
+                puts[path] = body
+            return {}
+
+        with mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch):
+            result = corehub.import_webhooks_config(token="tok", base_url="http://test", use_ssl=False,
+                                                    skip_verify=False,
+                                                    webhooks_data=yaml.safe_load(texts["webhooks.yaml"]))
+        self.assertEqual("restored", result["webhooks"]["status"])
+        self.assertEqual(WEBHOOKS, puts["/global-config/webhooks"])
+
+    def test_how_many_secrets_a_webhooks_entry_holds(self):
+        cases = [
+            ({"value": WEBHOOKS}, 3),
+            (WEBHOOKS, 3),
+            ({"webhooks": WEBHOOKS}, 3),
+            ({"items": WEBHOOKS}, 3),
+            (WEBHOOKS[0], 3),
+            ({"value": NO_SECRET_WEBHOOKS}, 0),
+            ({"value": []}, 0),
+            ({"error": "Core Hub answered 500"}, 0),
+            ({"enabled": True}, 0),
+            (None, 0),
+            ({"value": [{"webhookSecret": "  "}, {"customHeaders": {"A": "b", "C": None}}, "not a webhook"]}, 1),
+            # a URL with a user part (a password, or a user alone: services take a token there) or a query string
+            # carries a credential; one without does not
+            ({"value": [{"webhookUrl": "https://admin:test-pw@hooks.example.test/ops"}]}, 1),
+            ({"value": [{"webhookUrl": "https://hooks.example.test/ops?token=test-tok"}]}, 1),
+            ({"value": [{"webhookUrl": "https://test-tok-value@hooks.example.test/h"}]}, 1),
+            ({"value": [{"webhookUrl": "https://sk_test_x:@hooks.example.test/h"}]}, 1),
+            ({"value": [{"webhookUrl": "https://admin@h.test/x"}]}, 1),
+            ({"webhookUrl": "https://example.test/api?code=test-code", "customHeaders": {"X-Key": "k"}}, 2),
+            ({"value": [{"webhookUrl": "https://hooks.example.test/ops"}, {"webhookUrl": "https://@h.test/x"},
+                        {"webhookUrl": ""}, {"webhookUrl": None}, {"webhookUrl": "http://[::1/broken?x=1"}]}, 0),
+        ]
+        for webhooks, count in cases:
+            with self.subTest(webhooks=webhooks):
+                self.assertEqual(count, export_secrets.webhook_secrets_in_clear(webhooks))
+
+
+def _timeout(url):
+    """The error message CoreHub keeps for a delivery that timed out: its HTTP client (Ktor) quotes the URL."""
+    return f"Request timeout has expired [url={url}, request_timeout=30000 ms]"
+
+
+QUOTED_URL = "https://hooks.example.test/in?token=old-url-tok-17"
+# The delivery logs (or dead letters) of a webhook deleted since, whose URL held a token: CoreHub's lists of
+# WebhookDeliveryLogDto.
+DELIVERIES = [
+    {"id": "d1", "webhookConfigId": "w-gone", "webhookName": "gone", "eventType": "PIPELINE_STATUS", "success": False,
+     "attempt": 3, "errorMessage": _timeout(QUOTED_URL), "durationMs": 30000},
+    {"id": "d2", "webhookConfigId": "w-gone", "webhookName": "gone", "eventType": "PIPELINE_STATUS", "success": False,
+     "attempt": 1, "errorMessage": _timeout(QUOTED_URL), "durationMs": 30000},
+    {"id": "d3", "webhookConfigId": "w2", "webhookName": "audit", "eventType": "PIPELINE_STATUS", "success": False,
+     "attempt": 1, "errorMessage": _timeout("https://hooks.example.test/audit"), "durationMs": 30000},
+    {"id": "d4", "webhookConfigId": "w2", "webhookName": "audit", "eventType": "PIPELINE_STATUS", "success": True,
+     "attempt": 1, "errorMessage": None, "httpStatus": 200, "durationMs": 12},
+]
+
+
+class WebhookDeliverySecretsTests(_ExportCase):
+    """The delivery logs and dead letters of webhooks.yaml go as Core Hub gives them: the error message of a delivery
+    that failed can quote the URL it could not reach, a token in its query string included, for as long as Core Hub
+    keeps them (7 days, 30 for the dead letters), after the webhook itself was deleted or changed."""
+
+    def test_a_url_quoted_by_the_deliveries_of_a_webhook_gone_is_warned_about(self):
+        for include_secrets in (False, True):
+            with self.subTest(include_secrets=include_secrets):
+                corehub_seal.reset_seal_support_cache()
+                warnings = []
+                texts = self._export(FakeHub(webhooks=[], deliveries=DELIVERIES), include_secrets=include_secrets,
+                                     kind="full", warnings=warnings)
+
+                self.assertIn(QUOTED_URL, texts["webhooks.yaml"], "written as Core Hub gave them")
+                expected = export_secrets.webhooks_in_clear_warning(1)
+                self.assertIn(expected, warnings, "the one URL, quoted four times, counted once")
+                self.assertIn(expected, texts[export_secrets.WARNINGS_FILE_NAME])
+                self.assertNotIn("old-url-tok-17", expected)
+                self.assertIn("delivery logs and dead letters", expected)
+
+    def test_no_warning_for_deliveries_that_quote_no_credential(self):
+        corehub_seal.reset_seal_support_cache()
+        warnings = []
+        self._export(FakeHub(webhooks=NO_SECRET_WEBHOOKS, deliveries=DELIVERIES[2:]), include_secrets=False,
+                     kind="full", warnings=warnings)
+        self.assertFalse([w for w in warnings if "webhook" in w], warnings)
+
+    def test_how_many_urls_the_deliveries_quote(self):
+        listed = [{"id": "w5", "webhookUrl": QUOTED_URL}]
+        cases = [
+            ({"webhooks": {"value": []}, "delivery_logs": {"value": DELIVERIES}, "dead_letters": {"value": DELIVERIES}},
+             1),
+            # the URL of a webhook still there is counted with the webhook, not again for its deliveries
+            ({"webhooks": {"value": listed}, "delivery_logs": {"value": DELIVERIES}}, 1),
+            ({"webhooks": {"value": []}, "dead_letters": {"value": [
+                {"errorMessage": _timeout("https://test-tok-18@hooks.example.test/h")},
+                {"errorMessage": "Connect timeout has expired [url=https://admin:test-pw-19@hooks.example.test/x, "
+                                 "connect_timeout=unknown ms]"},
+                {"errorMessage": "Webhook delivery failed with status 500"}]}}, 2),
+            ({"delivery_logs": {"error": "Core Hub answered 500"}}, 0),
+            ({"delivery_logs": {"value": [{"errorMessage": _timeout("https://hooks.example.test/plain")}]}}, 0),
+            (None, 0),
+        ]
+        for configs, count in cases:
+            with self.subTest(configs=configs):
+                self.assertEqual(count, export_secrets.webhooks_file_secrets_in_clear(configs))
 
 
 class OidcWriterTests(unittest.TestCase):
@@ -706,7 +984,7 @@ class SealSupportTests(unittest.TestCase):
         self.assertEqual(corehub_seal.SEALS, corehub_seal.seal_support("tok", fetch=fetch))
 
     def test_a_core_hub_that_could_not_be_asked_is_not_called_too_old(self):
-        warning = export_secrets.not_sealed_warning(corehub_seal.UNREACHABLE, None)
+        warning = export_secrets.not_sealed_warning(corehub_seal.UNREACHABLE)
         self.assertIn("could not be asked whether it seals secrets", warning)
         self.assertIn("Export again", warning)
         self.assertNotIn("2.3.2 or later)", warning)
@@ -774,6 +1052,7 @@ class StorageKeyTests(unittest.TestCase):
     def setUp(self):
         _isolated_key_sources(self)
         self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
 
     def _bootstrap_file(self, content, name="bootstrap-core-hub.json"):
         path = os.path.join(self.directory, name)
@@ -781,45 +1060,63 @@ class StorageKeyTests(unittest.TestCase):
             handle.write(content if isinstance(content, str) else json.dumps(content))
         return path
 
-    def test_the_given_key_comes_first_then_the_environment_then_the_file(self):
-        """A key typed for one job is the one the user means, whatever the Automator has configured."""
+    def test_a_given_key_and_the_configured_one_are_found_apart(self):
+        """A key given for a job is that key, whatever the Automator has configured; the configured one is the
+        environment's, else the file's. Nothing falls back from one to the other: only a key given seals or opens."""
         os.environ[storage_key.BOOTSTRAP_FILE_ENV] = self._bootstrap_file({"storageKey": "from-file"})
         os.environ[storage_key.STORAGE_KEY_ENV] = "from-env"
-        key = resolve_storage_key("given")
+        key = storage_key.given_storage_key("given")
         self.assertEqual(("given", storage_key.EXPLICIT_SOURCE), (key.value, key.source))
-        self.assertEqual("from-env", resolve_storage_key().value)
-        self.assertEqual("from-env", resolve_storage_key("").value)
+        self.assertIsNone(storage_key.given_storage_key(None))
+        self.assertIsNone(storage_key.given_storage_key(""), "no key given is no key, configured or not")
+        self.assertEqual("from-env", storage_key.configured_storage_key().value)
         del os.environ[storage_key.STORAGE_KEY_ENV]
-        self.assertEqual("from-file", resolve_storage_key().value)
+        self.assertEqual("from-file", storage_key.configured_storage_key().value)
         named = StorageKey("from-cli", "$MY_KEY")
-        self.assertIs(named, resolve_storage_key(named))
+        self.assertIs(named, storage_key.given_storage_key(named))
         os.environ[storage_key.BOOTSTRAP_FILE_ENV] = os.path.join(self.directory, "none.json")
-        self.assertIsNone(resolve_storage_key())
-        self.assertIsNone(resolve_storage_key(""))
         self.assertIsNone(storage_key.configured_storage_key())
+        self.assertFalse(hasattr(storage_key, "resolve_storage_key"),
+                         "no fallback from a given key to the configured one")
 
     def test_whitespace_around_a_key_is_not_part_of_it(self):
         """A key pasted with a space or a line break around it is the key: sealed with the whitespace, the values
-        would open nowhere."""
+        would open nowhere (Core Hub strips it as well, from 2.3.2)."""
         os.environ[storage_key.BOOTSTRAP_FILE_ENV] = self._bootstrap_file({"storageKey": "  from-file\n"})
-        self.assertEqual("from-file", resolve_storage_key().value)
+        self.assertEqual("from-file", storage_key.configured_storage_key().value)
         os.environ[storage_key.STORAGE_KEY_ENV] = " from-env\t"
-        self.assertEqual("from-env", resolve_storage_key().value)
-        self.assertEqual("given", resolve_storage_key(" given \n").value)
-        self.assertEqual("named", resolve_storage_key(StorageKey("\tnamed ", "$MY_KEY")).value)
-        self.assertEqual("from-env", resolve_storage_key(" \n").value, "a blank key is no key")
+        self.assertEqual("from-env", storage_key.configured_storage_key().value)
+        self.assertEqual("given", storage_key.given_storage_key(" given \n").value)
+        self.assertEqual("named", storage_key.given_storage_key(StorageKey("\tnamed ", "$MY_KEY")).value)
+        self.assertIsNone(storage_key.given_storage_key(" \n"), "a blank key is no key")
         self.assertIsNone(storage_key.given_storage_key(StorageKey("  ", "$MY_KEY")))
         os.environ[storage_key.STORAGE_KEY_ENV] = "  "
-        self.assertEqual("from-file", resolve_storage_key().value, "a blank variable is no key")
+        self.assertEqual("from-file", storage_key.configured_storage_key().value, "a blank variable is no key")
         os.environ[storage_key.BOOTSTRAP_FILE_ENV] = self._bootstrap_file({"storageKey": " \n"})
-        self.assertIsNone(resolve_storage_key(), "nor a blank storageKey")
+        self.assertIsNone(storage_key.configured_storage_key(), "nor a blank storageKey")
+
+    def test_only_ascii_whitespace_around_a_key_is_stripped_as_core_hub_strips_it(self):
+        """The vector Core Hub's own stripping must agree with: Python's str.strip() and Kotlin's trim() disagree on
+        U+0085, and a no-break space is part of a key on both sides."""
+        for padding in (" ", "\t", "\n", "\r", "\x0b", "\x0c", " \r\n\t"):
+            with self.subTest(padding=repr(padding)):
+                self.assertEqual("k", storage_key.given_storage_key(f"{padding}k{padding}").value)
+        for kept in ("\xa0", "\x85", "\u2003", "\u200b", "\u3000", "\x1c"):
+            with self.subTest(kept=repr(kept)):
+                self.assertEqual(f"{kept}k{kept}", storage_key.given_storage_key(f" {kept}k{kept}\n").value)
+                self.assertIsNotNone(storage_key.given_storage_key(kept), "not a blank key")
+        os.environ[storage_key.STORAGE_KEY_ENV] = "\xa0from-env\n"
+        self.assertEqual("\xa0from-env", storage_key.configured_storage_key().value)
+        del os.environ[storage_key.STORAGE_KEY_ENV]
+        os.environ[storage_key.BOOTSTRAP_FILE_ENV] = self._bootstrap_file({"storageKey": "\x85from-file "})
+        self.assertEqual("\x85from-file", storage_key.configured_storage_key().value)
 
     def test_the_file_is_found_under_data_dir_else_under_opt_gluesync_data(self):
         del os.environ[storage_key.BOOTSTRAP_FILE_ENV]
         os.environ[storage_key.DATA_DIR_ENV] = self.directory
         path = self._bootstrap_file({"apiTokenSecret": "not this one", "storageKey": "from-data-dir"})
         self.assertEqual(path, storage_key.bootstrap_file_path())
-        key = resolve_storage_key()
+        key = storage_key.configured_storage_key()
         self.assertEqual(("from-data-dir", path), (key.value, key.source))
         del os.environ[storage_key.DATA_DIR_ENV]
         self.assertEqual("/opt/gluesync/data/bootstrap-core-hub.json", storage_key.bootstrap_file_path())
@@ -832,7 +1129,7 @@ class StorageKeyTests(unittest.TestCase):
                 with self.assertLogs(storage_key.logger, level=logging.DEBUG) as logs:
                     logging.disable(logging.NOTSET)
                     try:
-                        self.assertIsNone(resolve_storage_key())
+                        self.assertIsNone(storage_key.configured_storage_key())
                     finally:
                         logging.disable(logging.CRITICAL)
                 self.assertNotIn("half-a-secret", "\n".join(logs.output))

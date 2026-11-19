@@ -2,10 +2,10 @@
 """Offline tests of the Core Hub storage key given to the Automator's routes (strategy C of the enc:v1 contract).
 
 - export: the POST variants of the export routes take ``{include_secrets, storage_key}`` in the body and pass the
-  key on; the GET routes work as before, without a key; what an export could not do with its secrets travels in the
+  key on; the GET routes take no key; what an export could not do with its secrets travels in the
   X-Gluesync-Export-Warnings header for the page to show;
-- import: analyze / preview / import / validate / the full-backup and OIDC restores take the storage key of the
-  exporting installation in the body;
+- import: analyze / preview / import / validate / the full-backup and OIDC restores take the storage key the backup
+  was sealed with in the body;
 - everywhere: the key is refused in a URL, never echoed, never in a repr, the plan, the stored upload, the state or
   the MCP token file, and hidden from the logs while the request uses it (and only then).
 """
@@ -36,12 +36,15 @@ for path in (PROJECT_ROOT, TESTS_DIR):
 from fastapi import UploadFile  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import corehub_seal  # noqa: E402
 import export_secrets  # noqa: E402
 import import_plan  # noqa: E402
 from automator_app import app, corehub  # noqa: E402
 from automator_app.state import state  # noqa: E402
 from test_bootstrapper_export_secrets import FakeHub as ExportHub  # noqa: E402
-from test_bootstrapper_export_secrets import _ExportCase, _named, _zip_texts  # noqa: E402
+from test_bootstrapper_export_secrets import NO_SECRET_WEBHOOKS, WEBHOOKS, _ExportCase  # noqa: E402
+from test_bootstrapper_export_secrets import _isolated_key_sources  # noqa: E402
+from test_bootstrapper_export_secrets import _named, _zip_texts  # noqa: E402
 from test_bootstrapper_import_secrets import CREDENTIALS, STORAGE_KEY, _archive, _ArchiveCase  # noqa: E402
 from test_bootstrapper_import_secrets import FakeHub as ImportHub  # noqa: E402
 from test_bootstrapper_import_secrets import _sealed, _source_agent, _target_agent  # noqa: E402
@@ -72,6 +75,13 @@ def _hidden_from_logs(value):
 
 def _warnings_of(response):
     return json.loads(response.headers.get(app.EXPORT_WARNINGS_HEADER, "[]"))
+
+
+def _payload_text(response):
+    """What an export answered, as text: the files of a ZIP (its deflated bytes would hide any value), else the body."""
+    if response.content.startswith(b"PK"):
+        return "\n".join(_zip_texts(response.content).values())
+    return response.text
 
 
 class _RouteCase(unittest.TestCase):
@@ -129,7 +139,7 @@ class ExportRouteTests(_RouteCase):
                 self.assertEqual([WARNING], _warnings_of(response))
                 self.assertNotEchoed(response)
 
-    def test_the_get_routes_work_as_before_without_a_key(self):
+    def test_the_get_routes_take_no_key(self):
         for path in EXPORTS:
             with self.subTest(path=path):
                 response, seen = self._call("GET", f"{path}?include_secrets=true")
@@ -221,7 +231,7 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
             warnings = _warnings_of(response)
             self.assertEqual(1, len(warnings), warnings)
             self.assertIn("Secrets were masked, not exported", warnings[0])
-            self.assertIn("the Automator has no storage key", warnings[0])
+            self.assertIn(export_secrets.NO_KEY_GIVEN, warnings[0])
             texts = _zip_texts(response.content)
             self.assertEqual("*******", self.agents_of(texts)["src-agent"]["hostCredentials"]["password"])
             self.assertIn(warnings[0], _named(texts, export_secrets.WARNINGS_FILE_NAME))
@@ -234,6 +244,7 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
         # Only the two values of the fixtures Core Hub did not show are masked, and the page is told; and that the
         # values open only with the key given.
         self.assertEqual([export_secrets.GIVEN_KEY_NOTE, export_secrets.withheld_warning(2)], _warnings_of(response))
+        self.assertEqual([], self.hub.seal_bodies, "a key given seals here: Core Hub is not asked")
         self.assertNotEchoed(response)
         password = self.agents_of(_zip_texts(response.content))["src-agent"]["hostCredentials"]["password"]
         self.assertTrue(is_sealed(password))
@@ -263,24 +274,83 @@ class ExportThroughCoreHubTests(_ExportCase, _RouteCase):
         masked = self.client.get("/api/export/oidc?include_secrets=true")
         self.assertEqual(200, masked.status_code, masked.text)
         self.assertEqual("", masked.json()["oidc_configuration"]["clientSecret"], "blank: Core Hub keeps its own")
-        self.assertIn("the Automator has no storage key", _warnings_of(masked)[0])
+        self.assertIn(export_secrets.NO_KEY_GIVEN, _warnings_of(masked)[0])
         plain = self.client.get("/api/export/oidc")
         self.assertEqual(200, plain.status_code, plain.text)
         self.assertEqual("", plain.json()["oidc_configuration"]["clientSecret"])
         self.assertEqual([], _warnings_of(plain))
         self.assertEqual([{"include_secrets": "true"}, None], self.hub.oidc_params, "asked for only with secrets")
 
+    def test_the_smtp_get_route_no_longer_answers_the_password_in_clear(self):
+        """GET /api/export/smtp used to ask Core Hub for the password and answer it in clear to a SUPER_ADMIN (README:
+        "Changed"): now masked, and with include_secrets sealed or (nothing seals it here) masked with the reason."""
+        plain = self.client.get("/api/export/smtp")
+        self.assertEqual(200, plain.status_code, plain.text)
+        self.assertEqual("*******", plain.json()["smtp"]["password"])
+        self.assertNotIn(app.EXPORT_WARNINGS_HEADER, plain.headers)
+        asked = self.client.get("/api/export/smtp?include_secrets=true")
+        self.assertEqual(200, asked.status_code, asked.text)
+        self.assertNotIn("smtp-pass-12", asked.text)
+        self.assertEqual("*******", asked.json()["smtp"]["password"])
+        self.assertIn(export_secrets.NO_KEY_GIVEN, _warnings_of(asked)[0])
+
+    def test_a_key_configured_on_the_automator_never_seals_a_web_export(self):
+        """Anyone who can log in (the login takes any Core Hub: a fake one that says it cannot seal) would otherwise
+        have texts of their choice sealed with the configured key, and learn whether it is the public default. Every
+        export route, POST without a key and GET with include_secrets: a route that passed the configured key on, or
+        fell back to it, would seal with it again."""
+        self.hub.webhooks = None  # no webhook warning in the way
+        for configured in (KEY, DEFAULT_STORAGE_KEY):
+            _isolated_key_sources(self, GLUESYNC_STORAGE_KEY=configured)
+            for path in EXPORTS:
+                for method in ("POST", "GET"):
+                    with self.subTest(default=configured == DEFAULT_STORAGE_KEY, path=path, method=method):
+                        corehub_seal.reset_seal_support_cache()
+                        if method == "POST":
+                            response = self._post(path)
+                        else:
+                            response = self.client.get(f"{path}?include_secrets=true")
+                        self.assertEqual(200, response.status_code, response.text)
+                        payload = _payload_text(response)
+                        self.assertNotIn("enc:v1:", payload, "sealed by the Automator, with the configured key")
+                        self.assertNotIn(configured, payload)
+                        warnings = _warnings_of(response)
+                        self.assertNotIn(export_secrets.DEFAULT_KEY_WARNING, warnings)
+                        self.assertNotIn(export_secrets.GIVEN_KEY_NOTE, warnings)
+                        self.assertTrue([w for w in warnings if export_secrets.NO_KEY_GIVEN in w], warnings)
+                        self.assertEqual([], self.hub.value_calls(), "nothing to seal reaches Core Hub")
+            self.assertIn("*******", _payload_text(self._post("/api/export/pipeline/pipe/full")),
+                          "the payload is read: its secrets are masked")
+            self.assertEqual("*******", self._post("/api/export/smtp").json()["smtp"]["password"])
+
+    def test_the_webhook_secrets_of_a_full_backup_are_warned_about(self):
+        self.hub.webhooks = WEBHOOKS
+        expected = export_secrets.webhooks_in_clear_warning(3)
+        for response in (self.client.get("/api/export/full-backup"),
+                         self.client.get("/api/export/full-backup?include_secrets=true"),
+                         self._post("/api/export/full-backup")):
+            self.assertEqual(200, response.status_code, response.text)
+            self.assertIn(expected, _warnings_of(response))
+        # The JSON answer has no webhooks.yaml, no backup and no "Include secrets": its warning says so.
+        answer = self.client.get("/api/export/webhooks")
+        self.assertEqual(200, answer.status_code, answer.text)
+        self.assertEqual([export_secrets.webhooks_in_clear_warning(3, in_backup=False)], _warnings_of(answer))
+        self.hub.webhooks = NO_SECRET_WEBHOOKS
+        for response in (self.client.get("/api/export/full-backup"), self.client.get("/api/export/webhooks")):
+            self.assertEqual(200, response.status_code, response.text)
+            self.assertNotIn(app.EXPORT_WARNINGS_HEADER, response.headers)
+
     def test_the_entities_export_warns_too(self):
         response = self._post("/api/export/pipeline/pipe")
 
         self.assertEqual(200, response.status_code, response.text)
         warnings = _warnings_of(response)
-        self.assertIn("the Automator has no storage key", warnings[0])
+        self.assertIn(export_secrets.NO_KEY_GIVEN, warnings[0])
         self.assertIn(f"# WARNING: {warnings[0]}", response.text)
 
 
 class ImportRouteTests(_ArchiveCase):
-    """The storage key of the exporting installation on the import routes, against a fake Core Hub that cannot open
+    """The storage key the backup was sealed with on the import routes, against a fake Core Hub that cannot open
     sealed secrets (older than 2.3.2): only the key opens them."""
 
     def setUp(self):
@@ -346,7 +416,7 @@ class ImportRouteTests(_ArchiveCase):
         refused = self.client.post("/api/import/all", files=self.files)
         self.assertEqual(400, refused.status_code)
         self.assertIn("(sealed, not opened)", refused.json()["detail"])
-        self.assertIn("give the storage key of the Core Hub that made the backup with the import",
+        self.assertIn("give the storage key the backup was sealed with (the key typed for its export, else the one of",
                       refused.json()["detail"])
         self.assertNotIn("host-pass-1", refused.text)
 
@@ -435,7 +505,7 @@ class ImportRouteTests(_ArchiveCase):
         files = {"file": ("oidc.yaml", oidc.encode(), "application/x-yaml")}
         without_key = self.client.post("/api/import/oidc", files=files)
         self.assertEqual(200, without_key.status_code, without_key.text)
-        self.assertIn("give the storage key of the Core Hub that made the backup with the import",
+        self.assertIn("give the storage key the backup was sealed with (the key typed for its export, else the one of",
                       without_key.json()["warnings"][0])
         response = self.client.post("/api/import/oidc", files=files, data={"storageKey": KEY})
         self.assertEqual(200, response.status_code, response.text)
@@ -497,6 +567,58 @@ class NeverShownTests(unittest.TestCase):
                          redact({"storageKey": KEY, "storage_key": KEY, "includeSecrets": True}))
 
 
+INDEX_HTML = PROJECT_ROOT / "automator_app" / "static" / "index.html"
+
+
+class KeyFieldTests(unittest.TestCase):
+    def test_no_password_manager_fills_a_storage_key_field(self):
+        """A value in the export's key field decides the key that seals the export, and Core Hub is not asked: a
+        password manager filling it with the login password would seal the export with that password, silently.
+        Browsers ignore autocomplete="off" on a password input, not "new-password"."""
+        import re  # pylint: disable=import-outside-toplevel
+
+        page = INDEX_HTML.read_text(encoding="utf-8")
+        for field in ("export-storage-key", "import-storage-key"):
+            with self.subTest(field=field):
+                tag = re.search(r'<input[^>]*id="%s"[^>]*>' % field, page, re.S)
+                self.assertIsNotNone(tag)
+                self.assertIn('type="password"', tag.group(0))
+                self.assertIn('autocomplete="new-password"', tag.group(0))
+
+    def test_no_browser_fills_both_entries_of_the_export_key_with_a_suggested_password(self):
+        """Browsers offer a strong password for a pair of new-password fields and fill both with it: the entries would
+        match, and the export would be sealed with a random key that opens nowhere. The confirmation is not a password
+        field, so a suggestion accepted fills the first entry only and the export is refused; it is masked by CSS, and
+        kept out of form history, spellcheck and password managers."""
+        import re  # pylint: disable=import-outside-toplevel
+
+        page = INDEX_HTML.read_text(encoding="utf-8")
+        form = re.search(r'<form id="export-form".*?</form>', page, re.S).group(0)
+        self.assertEqual(1, len(re.findall(r'type="password"', form)), "one password field in the export form")
+        tag = re.search(r'<input[^>]*id="export-storage-key-confirm"[^>]*>', form, re.S).group(0)
+        for attribute in ('type="text"', 'autocomplete="off"', 'spellcheck="false"', 'autocapitalize="off"',
+                          'class="masked-text"', "data-1p-ignore", 'data-lpignore="true"'):
+            self.assertIn(attribute, tag)
+        self.assertNotIn("new-password", tag)
+        styles = (PROJECT_ROOT / "automator_app" / "static" / "styles.css").read_text(encoding="utf-8")
+        self.assertRegex(styles, r"\.masked-text\s*\{[^}]*-webkit-text-security:\s*disc")
+
+    def test_the_import_field_asks_for_the_key_the_backup_was_sealed_with(self):
+        """A backup sealed with a key typed for its export opens only with that key, not with the exporting Core
+        Hub's: the import field does not send the user to the wrong one."""
+        import re  # pylint: disable=import-outside-toplevel
+
+        page = INDEX_HTML.read_text(encoding="utf-8")
+        self.assertIn("Core Hub storage key the backup was sealed with", page)
+        self.assertNotIn("storage key of the exporting installation", page)
+        for script in ("app.js", "custom_import.js"):
+            with self.subTest(script=script):
+                text = (PROJECT_ROOT / "automator_app" / "static" / script).read_text(encoding="utf-8")
+                self.assertNotIn("key of the exporting", text)
+                self.assertIn("the key typed for its export, else that of the Core Hub that exported it",
+                              re.sub(r"'\s*\+\s*'", "", text))
+
+
 APP_JS = PROJECT_ROOT / "automator_app" / "static" / "app.js"
 
 # The export download of app.js under Node, with a fetch that records the request and answers one warning.
@@ -518,6 +640,13 @@ assert(calls[0].init.method === 'POST' && !calls[0].url.includes('K-123'), 'a PO
 assert(JSON.parse(calls[0].init.body).storage_key === 'K-123', 'the key in the body');
 await postExport('/api/export/all-pipelines', { includeSecrets: false, storageKey: 'K-123' }, 'x', 'f');
 assert(JSON.parse(calls[1].init.body).storage_key === null, 'no key without Include secrets');
+const refused = (key, confirmation) => {
+  try { typedExportKey(true, key, confirmation); return false; } catch (err) { return /differ/.test(err.message); }
+};
+assert(typedExportKey(true, 'K-123', 'K-123') === 'K-123', 'a key typed twice alike');
+assert(refused('K-123', 'K-124') && refused('K-123', '') && refused('', 'K-123'), 'two entries that differ');
+assert(typedExportKey(true, '', '') === '', 'no key');
+assert(typedExportKey(false, 'K-123', 'other') === '', 'no key without Include secrets');
 console.log('ok');
 """
 
@@ -531,6 +660,16 @@ class ExportDownloadJsTests(unittest.TestCase):
             (Path(tmp) / "t.mjs").write_text(helpers + NODE_SCRIPT, encoding="utf-8")
             proc = subprocess.run(["node", "t.mjs"], cwd=tmp, capture_output=True, text=True, timeout=60)
         self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+    def test_every_export_of_the_page_takes_the_key_typed_twice(self):
+        """The Export card's key decides alone the key that seals the export: a key mistyped in its hidden field would
+        seal secrets that open nowhere, so the page sends it only once its confirmation matches."""
+        source = APP_JS.read_text(encoding="utf-8")
+        options = source[source.index("const exportOptions = () => {"):]
+        options = options[:options.index("};")]
+        self.assertIn("typedExportKey(includeSecrets, exportStorageKeyInput", options)
+        self.assertIn("exportStorageKeyConfirmInput", options)
+        self.assertNotIn("exportStorageKeyInput?.value || '') :", options, "never the first field alone")
 
     def test_the_page_never_puts_the_key_in_a_url(self):
         for name in ("app.js", "custom_import.js"):

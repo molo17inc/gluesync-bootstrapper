@@ -21,17 +21,31 @@
 """Where the Automator finds the CoreHub storage key, which seals and opens the ``enc:v1:`` secrets of an export.
 
 1. a key given for one job (typed in the web UI, sent in a request body, named by the headless importer's
-   ``--storage-key-env``): whoever gives it has it, and gives it for this job, so it comes first;
+   ``--storage-key-env``): whoever gives it has it, and gives it for this job (:func:`given_storage_key`);
 2. the key configured on the Automator: the ``GLUESYNC_STORAGE_KEY`` environment variable, else the ``storageKey``
    of CoreHub's ``bootstrap-core-hub.json`` (the file ``GLUESYNC_BOOTSTRAP_FILE`` names, else
-   ``$DATA_DIR/bootstrap-core-hub.json``, else ``/opt/gluesync/data/bootstrap-core-hub.json``).
+   ``$DATA_DIR/bootstrap-core-hub.json``, else ``/opt/gluesync/data/bootstrap-core-hub.json``)
+   (:func:`configured_storage_key`).
 
-An export seals with the first of them (sealing reveals nothing). An import opens only with the key given for the
-job (see ``import_secrets``): the configured key never opens a sealed value in the web UI or the API, whatever the
-session; the headless importer, which the holder of the key runs, resolves it itself and gives it for its job.
+Only a key given for the job seals or opens anything here, never the configured one on its own: an export seals with the
+key given for it, else asks CoreHub to (see ``export_secrets``); an import opens with the key given for it, else passes
+the values to CoreHub (see ``import_secrets``), whatever the session. The web login takes any CoreHub, so the
+configured key would otherwise open secrets for a caller who sends them to a host of their choice, and seal chosen
+texts for one who wants to guess it. The headless importer, which the holder of the key runs, is the one place that
+reads the configured key: it gives it for its own job.
 
 The whitespace around a key, wherever it comes from, is not part of it: a key pasted with a space or a line break
-would otherwise seal values that open nowhere. A key that is blank without it is no key.
+would otherwise seal values that open nowhere. The whitespace is ASCII whitespace only (:data:`KEY_WHITESPACE`:
+spaces, tabs, line breaks, vertical tabs and form feeds), what a pasted or written key realistically carries, and a
+set named character by character, as the defaults of the two languages differ beyond it (Python's ``str.strip()``
+strips U+0085 and Kotlin's ``trim()`` does not; both strip a no-break space, U+2000 to U+200A, U+3000 and U+001C to
+U+001F, which are part of a key here). CoreHub strips the same six characters, from 2.3.2, before it derives the key
+of its metadata export (``trim { it in " \t\n\r\u000B\u000C" }``, not ``trim()``), so a key written with such
+whitespace around it in CoreHub's ``bootstrap-core-hub.json`` still matches the same key typed without it (and the
+other way round); any other character, a no-break space included, is part of the key on both sides. Both test
+suites pin it on the same value: the Automator's opens ``COREHUB_VECTOR`` with keys padded by those six characters,
+and refused with a no-break space or another space around it, and CoreHub's ``MetadataSecretsTest`` opens that vector
+through ``MetadataSecrets`` the same way. A key that is blank without it is no key.
 
 The key is a secret: it is never logged, written to a file or put in a URL, and :class:`StorageKey` never shows it.
 """
@@ -54,6 +68,13 @@ STORAGE_KEY_FIELD = "storageKey"
 DEFAULT_STORAGE_KEY = "gluesync-storage-key"
 # Where an explicit key came from, in place of the key itself.
 EXPLICIT_SOURCE = "the key given for this job"
+# The whitespace around a key that is not part of it (see the module); CoreHub strips the same.
+KEY_WHITESPACE = " \t\n\r\x0b\x0c"
+
+
+def strip_key(text: str) -> str:
+    """``text`` without the whitespace around it that is not part of a key (:data:`KEY_WHITESPACE`)."""
+    return text.strip(KEY_WHITESPACE)
 
 
 class StorageKey:
@@ -63,7 +84,7 @@ class StorageKey:
     __slots__ = ("_value", "source")
 
     def __init__(self, value: str, source: str):
-        self._value = value.strip()
+        self._value = strip_key(value)
         self.source = source
 
     @property
@@ -103,15 +124,16 @@ def _key_of_bootstrap_file(path: str) -> Optional[str]:
         logger.debug("Cannot read the storage key of %s: %s", path, type(error).__name__)
         return None
     key = content.get(STORAGE_KEY_FIELD) if isinstance(content, dict) else None
-    if not isinstance(key, str) or not key.strip():
+    if not isinstance(key, str) or not strip_key(key):
         logger.debug("%s has no %s", path, STORAGE_KEY_FIELD)
         return None
-    return key.strip()
+    return strip_key(key)
 
 
 def configured_storage_key() -> Optional[StorageKey]:
-    """The key configured on the Automator: ``GLUESYNC_STORAGE_KEY``, else the bootstrap file's; None without one."""
-    from_env = os.getenv(STORAGE_KEY_ENV, "").strip()
+    """The key configured on the Automator: ``GLUESYNC_STORAGE_KEY``, else the bootstrap file's; None without one.
+    Only the headless importer reads it, and gives it for its job (see the module)."""
+    from_env = strip_key(os.getenv(STORAGE_KEY_ENV, ""))
     if from_env:
         return StorageKey(from_env, STORAGE_KEY_ENV)
     path = bootstrap_file_path()
@@ -124,8 +146,3 @@ def given_storage_key(given: Union[str, StorageKey, None]) -> Optional[StorageKe
     around it; None for no key, or a blank one."""
     key = given if isinstance(given, StorageKey) else StorageKey(given or "", EXPLICIT_SOURCE)
     return key if key.value else None
-
-
-def resolve_storage_key(given: Union[str, StorageKey, None] = None) -> Optional[StorageKey]:
-    """The key to seal with: the one given for this job, else the configured one (see the module), or None."""
-    return given_storage_key(given) or configured_storage_key()

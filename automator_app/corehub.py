@@ -79,7 +79,6 @@ from export_template_from_corehub import (
     build_export_header,
     enrich_null_column_types_from_discovery,
 )
-import time
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -100,7 +99,7 @@ _GLOBAL_CONFIGS_BACKUP_FILE = "global-configs.yaml"
 # Global config sections removed from Core Hub; old backups may still contain them.
 _REMOVED_GLOBAL_CONFIG_KEYS = frozenset({"telemetry"})
 _SMTP_BACKUP_FILE = "smtp.yaml"
-_WEBHOOKS_BACKUP_FILE = "webhooks.yaml"
+_WEBHOOKS_BACKUP_FILE = export_secrets.WEBHOOKS_FILE_NAME
 _THRESHOLDS_BACKUP_FILE = "thresholds.yaml"
 _SCHEDULES_BACKUP_FILE = "schedules.yaml"
 _USERS_BACKUP_FILE = "users.yaml"
@@ -1880,7 +1879,7 @@ def export_pipeline_yaml(
         include_global_config: If True, embed global notification settings (SMTP) in this YAML.
                         Set to False when the global config is written to a separate file
                         (e.g. inside a ZIP backup) to avoid duplication.
-        storage_key: A storage key given for this export, to seal the SMTP password when CoreHub cannot
+        storage_key: A storage key given for this export, which seals the SMTP password here instead of CoreHub
                         (see export_secrets); the YAML says, in comments, when it is masked instead.
         warnings: When given, gets the same warnings as those comments (for the caller to show them).
     """
@@ -2306,7 +2305,8 @@ def export_pipeline_full_backup(
     """Export a full backup (YAML + agents-config + UDFs + function collection) for a single pipeline.
 
     Its secrets are masked, or with ``include_secrets`` sealed (see export_secrets; ``storage_key`` is a key given for
-    this export); the ZIP lists in secrets-warnings.txt what could not be sealed, and so does ``warnings`` (when given).
+    this export, which seals them here instead of CoreHub); the ZIP lists in secrets-warnings.txt what could not be
+    sealed, and so does ``warnings`` (when given).
     """
 
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
@@ -2529,7 +2529,7 @@ def export_all_pipelines_yaml(
         skip_schedules: If True, do not embed schedules in pipeline YAMLs.
                         Useful when schedules are backed up separately (e.g. full CoreHub backup).
         include_secrets: If True, export the secrets sealed (see export_secrets), else masked.
-        storage_key: A storage key given for this export, to seal the secrets when CoreHub cannot.
+        storage_key: A storage key given for this export, which seals the secrets here instead of CoreHub.
         secrets: The writer of an enclosing export (the full CoreHub backup), which then lists the warnings itself;
                         when None this export has its own and lists them in secrets-warnings.txt.
         warnings: When given, gets what the export could not do with the secrets (masked, default key).
@@ -2662,7 +2662,8 @@ def export_smtp_settings(
     """Export SMTP configuration from CoreHub.
 
     The password is masked, or with ``include_secrets`` sealed (field ``smtp.password``) by ``secrets``, the writer of
-    the export (one for this call when None, with ``storage_key``, a key given for this export). Never in clear.
+    the export (one for this call when None, with ``storage_key``, a key given for this export, which seals it here
+    instead of CoreHub). Never in clear.
     ``warnings`` (when given) gets what could not be done with it (masked instead of sealed, default key).
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
@@ -2687,8 +2688,19 @@ def export_webhooks_config(
     base_url: str,
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
+    warnings: Optional[List[str]] = None,
+    in_backup: bool = False,
 ) -> Dict[str, Any]:
-    """Export webhooks configuration from CoreHub."""
+    """Export webhooks configuration from CoreHub.
+
+    The signing secret, the custom header values and the URL of each webhook are exported as CoreHub gives them, in
+    clear, with or without "Include secrets": CoreHub's webhook PUT neither opens a sealed value nor keeps the stored
+    secret of one sent back masked, so a sealed or masked one would break the restore (see export_secrets). So are
+    the delivery logs and dead letters, whose error messages can quote the URL of a webhook (as CoreHub's HTTP
+    client reported a delivery that failed), an old one included. ``warnings`` (when given) gets the warning that
+    says how many secrets they hold, when they hold one, worded for webhooks.yaml of a backup (``in_backup``) or for
+    the answer of GET /api/export/webhooks.
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     endpoints = {
@@ -2711,6 +2723,9 @@ def export_webhooks_config(
             logger.warning("Failed to fetch webhooks config %s: %s", key, exc)
             configs[key] = {"error": str(exc)}
 
+    in_clear = export_secrets.webhooks_file_secrets_in_clear(configs)
+    if in_clear:
+        _pass_on_warnings(warnings, [export_secrets.webhooks_in_clear_warning(in_clear, in_backup=in_backup)])
     return configs
 
 
@@ -2825,9 +2840,9 @@ def export_oidc_config(
 
     The client secret is asked for only with ``include_secrets`` (CoreHub shows it to a SUPER_ADMIN only) and is
     written by ``secrets``, the writer of the export (one for this call when None, with ``storage_key``, a key given
-    for this export): sealed (field ``oidc.clientSecret``) or blank, which CoreHub reads as "keep the one you have".
-    Never in clear. ``warnings`` (when given) gets what could not be done with it (blank instead of sealed, default
-    key).
+    for this export, which seals it here instead of CoreHub): sealed (field ``oidc.clientSecret``) or blank, which
+    CoreHub reads as "keep the one you have" while its OIDC is enabled. Never in clear. ``warnings`` (when given) gets what could not be done
+    with it (blank instead of sealed, default key).
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -2897,7 +2912,11 @@ def export_full_corehub_backup(
 
     The SMTP password, the OIDC client secret and the secrets of agents-config.yaml are masked, or with
     include_secrets sealed by one writer for the whole backup (see export_secrets; ``storage_key`` is a key given for
-    this export); secrets-warnings.txt lists what could not be sealed, and so does ``warnings`` (when given).
+    this export, which seals them here instead of CoreHub); secrets-warnings.txt lists what could not be sealed, and
+    so does ``warnings`` (when given). The exception is webhooks.yaml: its webhook signing secrets, custom header
+    values and URLs with a user part or a query string (of the webhooks, or quoted by the error messages of their
+    delivery logs and dead letters) are in clear, with or without include_secrets, as CoreHub cannot restore them
+    sealed or masked yet; secrets-warnings.txt and ``warnings`` say so whenever it holds one.
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
     secrets = secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
@@ -2919,12 +2938,16 @@ def export_full_corehub_backup(
                        token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify,
                        include_secrets=include_secrets, secrets=secrets)
 
-        # Webhooks config
+        # Webhooks config: its secrets in clear (CoreHub cannot restore them otherwise), with a warning when it has one
         try:
+            webhook_warnings: List[str] = []
             webhooks = export_webhooks_config(
-                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify
+                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify, warnings=webhook_warnings,
+                in_backup=True,
             )
             zip_file.writestr(_WEBHOOKS_BACKUP_FILE, _dump_to_yaml(webhooks).encode("utf-8"))
+            for message in webhook_warnings:
+                secrets.warn(message)
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning("Failed to export webhooks config: %s", exc)
             zip_file.writestr(_WEBHOOKS_BACKUP_FILE, _dump_to_yaml({"error": str(exc)}).encode("utf-8"))
@@ -3631,8 +3654,8 @@ def import_users(
 
 def _put_oidc_restoring_the_rest(payload: Dict[str, Any], token: str) -> Optional[str]:
     """PUT the OIDC configuration. When CoreHub refuses its sealed client secret (it does not open there), PUT it again
-    with the secret blank, so the rest is restored and CoreHub keeps the client secret it has: the warning returned
-    says so."""
+    with the secret blank, so the rest is restored and CoreHub keeps the client secret it has while its OIDC is
+    enabled: the warning returned says so."""
     fields = [import_secrets.OIDC_CLIENT_SECRET_FIELD] if import_secrets.is_sealed(payload.get("clientSecret")) else []
     try:
         put_sealed_config("/oidc/configuration", token, payload, fields, "the OIDC configuration")
@@ -3640,7 +3663,7 @@ def _put_oidc_restoring_the_rest(payload: Dict[str, Any], token: str) -> Optiona
     except import_secrets.SealedSecretRefused as refused:
         fetch_core_hub("/oidc/configuration", method="PUT", token=token, body=dict(payload, clientSecret=""))
         return (f"{refused}. The other OIDC settings were restored without it: Core Hub keeps the client secret it "
-                "has.")
+                "has while its OIDC is enabled (a disabled configuration loses it).")
 
 
 def import_oidc_config(
@@ -4163,15 +4186,13 @@ def import_full_corehub_backup(
     Each domain is restored independently. Pipelines are restored via the
     existing import-all logic (agents-config + per-pipeline YAMLs + UDFs).
     AI settings come last, once the users they belong to exist.
-    ``storage_key``: the storage key of the CoreHub that made the backup, given
+    ``storage_key``: the storage key the backup was sealed with (the key typed
+    for its export, else the one of the CoreHub that exported it), given
     for this restore, to open its sealed SMTP password and OIDC client secret
     (see import_secrets). ``sealed``: the sealed secrets of this restore, which
     the caller hides from the logs; when None, one of its own, hidden from the
     logs until the restore ends.
     """
-    import tempfile
-    import shutil
-
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     results: Dict[str, Any] = {}
@@ -4181,9 +4202,9 @@ def import_full_corehub_backup(
     if sealed is None:
         sealed = _sealed_import(token, storage_key, registry=import_plan.SECRETS)
 
-    # Extract ZIP contents to a temporary directory
-    extract_dir = Path(tempfile.gettempdir()) / f"corehub_restore_{int(time.time())}"
-    extract_dir.mkdir(parents=True, exist_ok=True)
+    # Extract ZIP contents to a temporary directory of this restore's own (owner-only): restores run in worker
+    # threads, so two of them may run at once, even within the same second.
+    extract_dir = Path(tempfile.mkdtemp(prefix="corehub_restore_"))
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
             _safe_extract_zip(zf, extract_dir)
