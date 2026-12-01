@@ -71,6 +71,27 @@ class AgentOverridesTests(unittest.TestCase):
         self.assertIn("trustServerCertificate=True", "\n".join(lines))
         self.assertIn("customHostCredentials.allowPublicKeyRetrieval=True", "\n".join(lines))
 
+    def test_custom_secrets_given_through_the_overrides_never_show_in_the_change_line(self):
+        """The overrides are a way to give a custom secret a masked backup does not hold: the agent gets it, and the
+        line that reaches the log and the import's notes shows it masked, nested ones included."""
+        items = [{"agentId": "o1", "agentTag": "oracle-logminer", "agentType": "SOURCE",
+                  "hostCredentials": {"host": "db", "port": 1521, "username": "u", "password": "pw"},
+                  "customHostCredentials": {"logminerPassword": "*******"}}]
+        overrides = agent_overrides.load(json.dumps({"oracle-logminer": {"customHostCredentials": {
+            "logminerPassword": "S3cr3tLM", "apiKey": "AK-123456", "clientSecret": "CS-987654",
+            "sshTunnel": {"host": "bastion", "privateKey": "PK-555"}, "fetchSize": 250}}}), env={})
+
+        lines = "\n".join(agent_overrides.apply(items, overrides, env={}))
+
+        custom = items[0]["customHostCredentials"]
+        self.assertEqual(("S3cr3tLM", "AK-123456", "PK-555"),
+                         (custom["logminerPassword"], custom["apiKey"], custom["sshTunnel"]["privateKey"]))
+        for secret in ("S3cr3tLM", "AK-123456", "CS-987654", "PK-555"):
+            self.assertNotIn(secret, lines)
+        self.assertIn("customHostCredentials.logminerPassword=***", lines)
+        self.assertIn("customHostCredentials.fetchSize=250", lines)
+        self.assertIn("'host': 'bastion'", lines)
+
     def test_password_in_json_is_refused(self):
         with self.assertRaises(agent_overrides.AgentOverrideError):
             agent_overrides.load('{"mssql-ct": {"password": "x"}}', env={})

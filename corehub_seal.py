@@ -23,10 +23,9 @@ key configured on the Automator never seals an export: see ``export_secrets``).
 
 A CoreHub with the metadata export (one that has ``POST /metadata/secrets/seal``; which Gluesync release ships it is
 not decided, so no version is named) seals secrets for a SUPER_ADMIN and opens the sealed values it receives on the
-agent credentials, specific configuration, SMTP and OIDC PUTs. Whatever the user's role, it also reads its placeholder
-``<hidden>`` in an agent's credentials and specific configuration as "keep the secret stored here" (see
-``import_secrets``): a seal route that answers, even 403, tells it is one. What it does is asked once per CoreHub
-and token, with an empty seal request, which derives no key.
+agent credentials, specific configuration, SMTP and OIDC PUTs, for a SUPER_ADMIN only: a seal route that answers 403
+tells a CoreHub with the metadata export and a user of another role. What it does is asked once per CoreHub and token,
+with an empty seal request, which derives no key.
 
 Each seal call draws a new salt unless it names one (``salt``, standard Base64 of 16 bytes): the calls of one export
 name the salt of its first answer, so that the whole export has one salt (an import derives at most

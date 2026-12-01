@@ -50,6 +50,7 @@ import os
 import re
 from typing import Any, Dict, List, Mapping, Optional
 
+from utils.redact import redact
 from utils.storage_key import STORAGE_KEY_ENV
 
 ENV_INLINE = "GS_IMPORT_AGENT_OVERRIDES"
@@ -239,7 +240,9 @@ def _apply_to_agent(agent: Dict[str, Any], entry: Dict[str, Any], env: Mapping[s
         custom = dict(agent.get("customHostCredentials") or {})
         for ck, cv in entry["customHostCredentials"].items():
             if custom.get(ck) != cv:
-                changed.append(f"customHostCredentials.{ck}={cv}")
+                # The change line goes to the log and the import's notes: a secret it carries shows masked, at any
+                # depth (the overrides are a way to give a custom secret a backup does not hold).
+                changed.append(f"customHostCredentials.{ck}={redact({ck: cv})[ck]}")
             custom[ck] = cv
         agent["customHostCredentials"] = custom
     if not changed:

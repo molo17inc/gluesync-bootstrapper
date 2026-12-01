@@ -86,7 +86,8 @@ _NOT_ASKED = "not-asked"
 NO_KEY_GIVEN = "no storage key was given with the import"
 
 # What CoreHub takes as "keep the SMTP password you have": its SMTP configuration requires the field, so a PUT that
-# leaves it out is refused whole, and a blank one keeps the stored password.
+# leaves it out is refused whole, and a blank one keeps the stored password for the same server, port, connection
+# security and user (another login is stored without a password).
 SMTP_KEEP_STORED_PASSWORD = ""
 
 _HOW_TO_GIVE_KEY = ("give the storage key the backup was sealed with (the key typed for its export, else the one of "
@@ -98,7 +99,8 @@ HOW_TO_OPEN = (f"{_HOW_TO_GIVE_KEY}, or import into a Core Hub that can open sea
 _HOW_TO_GIVE_PASSWORD = ("give the password in the Customize step, agent_passwords, passwordRef or "
                          "GS_IMPORT_AGENT_PASSWORD_<TAG>")
 _HOW_TO_GIVE_SECRETS = ("write {which} secrets into agents-config.yaml (custom credentials also through the "
-                        "customHostCredentials of the agent overrides)")
+                        "customHostCredentials of the agent overrides, but for a key named password, pwd or pass, "
+                        "which the overrides refuse)")
 # Why a secret the backup does not hold is never sent as CoreHub's placeholder: the import binds new agents.
 _NO_PLACEHOLDER = ("the import creates the agents it binds, and Core Hub refuses its placeholder for a secret it has no "
                    "stored value for (2.3.3.0 and later), as a new connection has none, or, older, would store the "
@@ -219,9 +221,7 @@ AgentRef = Tuple[str, str, str]
 
 class SealedImport:
     """The sealed secrets of one import job: opened here, passed on to CoreHub, or not opened (then treated as not
-    exported). CoreHub is asked whether it opens them only when a value does not open here, and whether it keeps a
-    secret sent as its placeholder only when an agent has a secret other than its password that the backup does not
-    hold: one probe answers both, asked once.
+    exported). CoreHub is asked whether it opens them only when a value does not open here, once.
 
     Each value is tried with the key given for the job (``storage_key``) and with no other: the key configured on the
     Automator opens nothing unless the caller gives it for the job, as only the headless importer does (see the
@@ -352,7 +352,7 @@ class SealedImport:
 
     def open_agents(self, agents: Any) -> None:
         """Settles in place every sealed value of the agent entries of agents-config.yaml: opened, left sealed for
-        CoreHub, or replaced by the placeholder of a secret that was not exported."""
+        CoreHub, or replaced by the mask of a secret that was not exported (which the import then refuses)."""
         for entry in agents if isinstance(agents, list) else []:
             if isinstance(entry, dict):
                 self._open_agent(entry)
@@ -450,21 +450,14 @@ def _how_to_give(fields: List[str]) -> str:
     return ", and ".join(hows)
 
 
-def refused_fields(entry: Any) -> List[str]:
-    """The secrets of an agent entry the backup does not hold (field paths) that the import refuses the agent for:
-    every one, the password unless given through its own channels (the overrides and passwords applied to ``entry``
-    before), as none can be left to CoreHub (``_NO_PLACEHOLDER``)."""
-    return not_exported_fields(entry)
-
-
 def not_exported_message(agents: List[Any], sealed: Optional[SealedImport]) -> str:
-    """Which secrets of ``agents`` the backup does not hold that the import refuses them for (:func:`refused_fields`),
-    and what to do, for a refusal of the import."""
+    """Which secrets of ``agents`` the backup does not hold, which the import refuses them for, every one, as none can
+    be left to CoreHub (``_NO_PLACEHOLDER``), and what to do, for a refusal of the import."""
     lines: List[str] = []
     all_fields: List[str] = []
     sealed_left = False
     for entry in agents:
-        fields = refused_fields(entry)
+        fields = not_exported_fields(entry)
         if not fields:
             continue
         not_opened = sealed.not_opened(entry) if sealed is not None else []
@@ -506,8 +499,9 @@ def smtp_payload(payload: Dict[str, Any], sealed: SealedImport) -> Tuple[Dict[st
         return written, None
     written["password"] = SMTP_KEEP_STORED_PASSWORD
     return written, (f"The SMTP password ({SMTP_PASSWORD_FIELD}) is sealed and was not opened "
-                     f"({sealed.why_not_opened()}): it was not restored, Core Hub keeps the password it has. "
-                     f"To restore it, {HOW_TO_OPEN}, or enter it in Core Hub.")
+                     f"({sealed.why_not_opened()}): it was not restored, Core Hub keeps the password it has for the "
+                     f"same server, port, connection security and user. To restore it, {HOW_TO_OPEN}, or enter it in "
+                     "Core Hub.")
 
 
 def oidc_payload(payload: Dict[str, Any], sealed: Optional[SealedImport]) -> Tuple[Dict[str, Any], Optional[str]]:

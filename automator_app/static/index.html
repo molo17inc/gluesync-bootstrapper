@@ -539,11 +539,9 @@
                       Backups with masked passwords need Customize to enter SOURCE/TARGET passwords.
                       Validate and Import All stay available for archives that already have real passwords.
                       Other secrets a backup leaves out (TLS passwords, connection strings, secrets of the
-                      custom credentials or of the specific configuration) go to a Core Hub with the metadata
-                      export as its placeholder: it keeps the value it has stored for each, or has none and it
-                      must be entered in Core Hub (the import says which). An older Core Hub would store the
-                      placeholder as the secret: the import refuses them there until they are written into
-                      agents-config.yaml.
+                      custom credentials or of the specific configuration) are written into agents-config.yaml
+                      (those of the custom credentials also through the agent overrides): no Core Hub keeps them
+                      for the agents the import creates, so the import refuses them until they are given.
                     </p>
                     <div class="button-group">
                       <button

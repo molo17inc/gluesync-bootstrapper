@@ -1135,17 +1135,16 @@ async function checkAutomatorVersion() {
 
 function paraphraseImportError(raw) {
   const text = String(raw || '');
-  if (/would store the placeholder as the secret itself/i.test(text)) {
-    // Secrets other than the passwords that the backup leaves out, and a Core Hub that cannot be sent its placeholder
-    // for them: no field of the page takes them.
+  if (/refuses its placeholder for a secret it has no stored value for/i.test(text)) {
+    // Secrets other than the passwords that the backup leaves out: no Core Hub keeps them for the agents the import
+    // creates, and no field of the page takes them.
     const sealedHint = /not opened/i.test(text)
       ? ' A sealed one opens with the Core Hub storage key the backup was sealed with, entered above.'
       : '';
     return 'This backup leaves out secrets other than the passwords (TLS passwords, connection strings, secrets of '
-      + 'the custom credentials or of the specific configuration), and this Core Hub has no metadata export (or could '
-      + 'not be asked): it would store a placeholder as the secret itself. Write them into agents-config.yaml, or '
-      + 'import into a Core Hub with the metadata export, which keeps the value it has stored for each; a masked '
-      + `password is entered with Customize.${sealedHint} The log has the details.`;
+      + 'the custom credentials or of the specific configuration), and no Core Hub can keep them for the agents the '
+      + 'import creates. Write them into agents-config.yaml (secrets of the custom credentials also through the agent '
+      + `overrides); a masked password is entered with Customize.${sealedHint} The log has the details.`;
   }
   if (/sealed/i.test(text)) {
     return 'This backup has sealed secrets that were not opened. Enter the Core Hub storage key the backup was '

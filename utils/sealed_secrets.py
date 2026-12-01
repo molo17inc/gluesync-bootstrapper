@@ -66,8 +66,9 @@ _ASSOCIATED_DATA_PREFIX = "gluesync-metadata-export:v1:"
 # other, as CoreHub reads it (``isExportMask``).
 MASKED_SECRET = "*******"
 
-# What CoreHub answers in place of a secret it does not reveal, and what it reads in a request as "keep the secret
-# stored here" (a CoreHub with the metadata export does so in an agent's credentials and specific configuration).
+# What CoreHub answers in place of a secret it does not reveal. In a request it reads it as "keep the secret stored
+# here" only where one is stored (2.3.3.0 refuses it where none is, an older one may store it as the secret): the
+# import never sends it.
 COREHUB_HIDDEN_SECRET = "<hidden>"
 
 # The maps of an agent's entry that hold secrets: the start of a secret's field path.

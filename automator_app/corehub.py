@@ -66,6 +66,7 @@ import import_plan
 import import_secrets
 import transactions_audit
 from courier_export import export_courier_block
+from courier_support import status_of
 from export_secrets import SecretWriter, secret_writer_for_export
 from courier_inbound_support import provision_courier_agent
 from export_template_from_corehub import (
@@ -2078,16 +2079,6 @@ def _is_masked_secret(value: Any) -> bool:
     return import_secrets.is_not_exported(value)
 
 
-def has_masked_custom_secret(custom: Any) -> bool:
-    """True when custom host credentials hold a masked secret (``*******`` or ``<hidden>``) at any depth, list items
-    included (Core Hub's export masks those too)."""
-    if isinstance(custom, dict):
-        return any(has_masked_custom_secret(value) for value in custom.values())
-    if isinstance(custom, list):
-        return any(has_masked_custom_secret(value) for value in custom)
-    return _is_masked_secret(custom)
-
-
 def _without_masked(value: Any) -> Any:
     if isinstance(value, dict):
         return drop_masked_custom_secrets(value)
@@ -3194,7 +3185,7 @@ def import_smtp_settings(
     if isinstance(payload, dict):
         payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        warning = _put_smtp_restoring_the_rest(payload, token) or warning
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore SMTP settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
@@ -3224,6 +3215,8 @@ _SMTP_LOGIN_FIELDS = ("smtpServer", "portNumber", "secureConnection", "username"
 _SMTP_PASSWORD_NOT_KEPT = ("Core Hub keeps the SMTP password it has only for the server, port, connection security "
                            "and user it was entered for, and the restored settings change them: they are stored "
                            "without a password, which has to be entered in Core Hub")
+_SMTP_NOTHING_STORED = ("Core Hub has no SMTP settings, so no password to keep: they are stored without one, which has "
+                        "to be entered in Core Hub")
 
 
 def _smtp_login(settings: Dict[str, Any]) -> tuple:
@@ -3234,19 +3227,27 @@ def _smtp_login(settings: Dict[str, Any]) -> tuple:
 
 
 def _smtp_password_not_kept(payload: Any, token: str) -> Optional[str]:
-    """Why CoreHub keeps no password for SMTP settings sent without one (blank): the password it has is for another
-    login. None when it keeps it, has none, or cannot be asked (only a warning is at stake). Asked before the PUT,
-    which replaces the stored settings."""
+    """Why CoreHub keeps no password for SMTP settings sent without one (blank): it has no SMTP settings (404), or the
+    ones it has are for another login. None when they log in as the stored ones do, or when CoreHub cannot be asked
+    (only a warning is at stake). Asked before the PUT, which replaces the stored settings. CoreHub answers its
+    placeholder for the stored password whether one is stored or not, so that it has one is not known here."""
     if not isinstance(payload, dict) or payload.get("password") != import_secrets.SMTP_KEEP_STORED_PASSWORD:
         return None
     try:
         stored = fetch_core_hub(_SMTP_CONFIG_PATH, token=token)
-    except Exception as error:  # pylint: disable=broad-except  # no stored settings (404), or no answer
+    except Exception as error:  # pylint: disable=broad-except  # only a warning is at stake
+        if status_of(error) == 404:
+            return _SMTP_NOTHING_STORED
         logger.debug("The stored SMTP settings could not be read to compare their login: %s", error)
         return None
-    if not isinstance(stored, dict) or not stored.get("password") or _smtp_login(stored) == _smtp_login(payload):
+    if not isinstance(stored, dict) or _smtp_login(stored) == _smtp_login(payload):
         return None
     return _SMTP_PASSWORD_NOT_KEPT
+
+
+def _joined_warnings(*warnings: Optional[str]) -> Optional[str]:
+    """The warnings given, in order, as one text; None when there is none."""
+    return " ".join(warning for warning in warnings if warning) or None
 
 
 def _put_smtp_restoring_the_rest(payload: Any, token: str) -> Optional[str]:
@@ -3291,13 +3292,14 @@ def import_global_notifications(
 
     Accepts either a dict already shaped like the SMTP config, or one wrapped
     under a ``globalNotifications`` key (as written to global-config.yaml).
-    A masked password ("*******" or "<hidden>") or none is sent blank so the
-    existing CoreHub password is preserved instead of being overwritten with a
-    sentinel (CoreHub refuses SMTP settings without a password field). A sealed
-    one (``enc:v1:``, field ``smtp.password``) is opened with the storage key
-    given for the job, or passed to a CoreHub that opens it, or else sent blank
-    too: the result's ``warning`` says so. ``sealed``: the sealed secrets of the
-    import job.
+    A masked password ("*******" or "<hidden>") or none is sent blank, so that
+    CoreHub keeps the password it has stored instead of storing a sentinel
+    (CoreHub refuses SMTP settings without a password field); it keeps it only
+    for the same server, port, connection security and user, and the result's
+    ``warning`` says when it does not, or has none. A sealed one (``enc:v1:``,
+    field ``smtp.password``) is opened with the storage key given for the job,
+    or passed to a CoreHub that opens it, or else sent blank too: the
+    ``warning`` says so. ``sealed``: the sealed secrets of the import job.
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -3310,7 +3312,7 @@ def import_global_notifications(
 
     payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        warning = _put_smtp_restoring_the_rest(payload, token) or warning
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore global notification settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
@@ -4996,6 +4998,10 @@ def _bind_config_agent(
     # Extract certificate info before processing credentials.
     # A masked secret of the backup is no value: never sent as the mask, nor as CoreHub's placeholder, which CoreHub
     # refuses for a new agent (the import refuses an agent with one before anything is created): left out.
+    left_out = import_secrets.not_exported_fields(conf_agent)
+    if left_out:
+        logger.warning("Agent %s: secrets the config does not hold are left out, to be entered in Core Hub: %s",
+                       agent_tag, ", ".join(left_out))
     host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
                                                            import_secrets.HOST_CREDENTIALS)
     custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
@@ -5129,8 +5135,10 @@ def import_pipeline_config_only(
     """Create a pipeline and bind agents from a single config object.
 
     A secret of an agent that the config does not hold (``*******``, ``<hidden>``) is left out: never sent as the
-    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds (callers refuse such an
-    agent before calling, naming the field).
+    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds, and a warning in the log
+    names it. The import of a backup refuses such an agent before calling, naming the field; ``duplicate_pipeline``
+    does not: the credentials it reads from CoreHub hold the placeholder for every secret but the password it is
+    given, so the new agents get none of those, and they are entered in CoreHub.
 
     ``continue_on_credentials_failure`` (env GS_IMPORT_CONTINUE_ON_CREDENTIALS_FAILURE): a credentials PUT that
     fails on a connection error or a 5xx no longer stops the import: the agent is listed under

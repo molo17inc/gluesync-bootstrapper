@@ -30,6 +30,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import import_secrets  # noqa: E402
+
 MASKED = "*******"
 HIDDEN = "<hidden>"
 STORAGE_KEY = "a-storage-key-of-its-own"
@@ -152,7 +154,7 @@ class BackupCustomCredentialsTests(unittest.TestCase):
                 else:
                     for key in SECRET_KEYS:
                         self.assertEqual(custom[key], MASKED)
-        self.assertTrue(corehub.has_masked_custom_secret(custom))
+        self.assertTrue(import_secrets.not_exported_fields({"customHostCredentials": custom}))
 
     @staticmethod
     def _full_backup(agents, include_secrets):
@@ -186,12 +188,15 @@ class MaskedCustomSecretHelpersTests(unittest.TestCase):
     def test_detection_covers_both_placeholders_at_any_depth(self):
         import automator_app.corehub as corehub
 
-        self.assertTrue(corehub.has_masked_custom_secret({"u2mClientSecret": MASKED}))
-        self.assertTrue(corehub.has_masked_custom_secret({"u2mClientSecret": HIDDEN}))
-        self.assertTrue(corehub.has_masked_custom_secret({"oauth": {"clientSecret": HIDDEN}}))
-        self.assertFalse(corehub.has_masked_custom_secret(DATABRICKS_CUSTOM))
-        self.assertFalse(corehub.has_masked_custom_secret({}))
-        self.assertFalse(corehub.has_masked_custom_secret(None))
+        def masked(custom):
+            return import_secrets.not_exported_fields({"customHostCredentials": custom})
+
+        self.assertEqual(["customHostCredentials.u2mClientSecret"], masked({"u2mClientSecret": MASKED}))
+        self.assertEqual(["customHostCredentials.u2mClientSecret"], masked({"u2mClientSecret": HIDDEN}))
+        self.assertEqual(["customHostCredentials.oauth.clientSecret"], masked({"oauth": {"clientSecret": HIDDEN}}))
+        self.assertEqual([], masked(DATABRICKS_CUSTOM))
+        self.assertEqual([], masked({}))
+        self.assertEqual([], masked(None))
 
     def test_dropping_removes_the_placeholders_and_keeps_the_rest(self):
         import automator_app.corehub as corehub

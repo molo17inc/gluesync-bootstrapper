@@ -43,8 +43,8 @@ handed to the import as the key of this job, whatever the Core Hub user's role (
 environment the plan's passwordRef reads). This is the only path where the configured key opens anything: the web UI
 and the API open sealed secrets only with a key given with the request. Without it a Core Hub that can open sealed
 secrets (one with the metadata export) opens them for a SUPER_ADMIN; otherwise they count as masked: a password needs
-what the password of a masked backup needs, any other secret is sent as Core Hub's placeholder to a Core Hub with the
-metadata export (it keeps the value it has stored), and refuses the pipeline on an older one (see import_secrets.py).
+what the password of a masked backup needs, any other secret is written into agents-config.yaml (custom credentials
+also through the agent overrides), else the import refuses the pipeline (see import_secrets.py).
 
 Exit code: 0 every pipeline fully imported; 2 a pipeline was created/resumed but only partially restored (an
 entity failed or was not created); 1 nothing was imported (or the archive / overrides were refused).

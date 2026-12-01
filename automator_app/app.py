@@ -703,27 +703,21 @@ def _is_agent_entry(value: Dict[str, Any]) -> bool:
     return "agentType" in value or any(isinstance(value.get(section), dict) for section in _AGENT_SECTIONS)
 
 
-def _masked_refusal(value: Any) -> bool:
+def _has_masked_password(value: Any) -> bool:
     """Whether the import refuses ``value`` (agents-config.yaml, its agents, or one agent entry) for a secret the
     backup does not hold (``*******`` or ``<hidden>``, a sealed one nothing opened included): an agent's password (it
     has channels of its own), and any other secret of an agent by Core Hub's rule (TLS passwords, connection string,
-    the secrets of the custom credentials and of the specific configuration), which none can be left to Core Hub
-    (``import_secrets.refused_fields``). Outside an agent entry, a ``password`` field the backup does not hold."""
+    the secrets of the custom credentials and of the specific configuration), as none can be left to Core Hub
+    (``import_secrets.not_exported_fields``). Outside an agent entry, a ``password`` field the backup does not hold."""
     if isinstance(value, dict):
         if _is_agent_entry(value):
-            return bool(import_secrets.refused_fields(value))
+            return bool(import_secrets.not_exported_fields(value))
         if _is_masked(value.get("password")):
             return True
-        return any(_masked_refusal(v) for v in value.values())
+        return any(_has_masked_password(v) for v in value.values())
     if isinstance(value, (list, tuple, set)):
-        return any(_masked_refusal(v) for v in value)
+        return any(_has_masked_password(v) for v in value)
     return False
-
-
-def _has_masked_password(value: Any) -> bool:
-    """Whether ``value`` (agents-config.yaml, its agents, or one agent entry) holds any secret the backup does not
-    hold: the import refuses every one (``_masked_refusal``)."""
-    return _masked_refusal(value)
 
 
 NO_PIPELINES_IMPORTED = "No pipelines were imported from the archive."
@@ -3307,9 +3301,9 @@ def _import_base_name(meta: Any, embedded_name: Optional[str], old_pipeline_id: 
 
 def _reject_masked_agents(job: _ArchiveImport, name: str, agents_for_pipeline: list) -> bool:
     """Record an error and return True when the import refuses an agent of the pipeline for a secret the backup does
-    not hold (one it left out, or a sealed one nothing could open; see ``_masked_refusal``). The error names each
+    not hold (one it left out, or a sealed one nothing could open; see ``_has_masked_password``). The error names each
     field, why, and what to do."""
-    masked = [a for a in agents_for_pipeline if isinstance(a, dict) and _masked_refusal(a)]
+    masked = [a for a in agents_for_pipeline if isinstance(a, dict) and _has_masked_password(a)]
     if not masked:
         return False
     details = import_secrets.not_exported_message(masked, job.sealed) or (
@@ -4096,7 +4090,7 @@ def _run_archive_import_body(contents: bytes, agent_overrides_text: Optional[str
     _open_sealed_secrets(job)
     # Before any credentials are sent (and before the globals, so a bad mapping changes nothing).
     _apply_agent_overrides(job, agents_list, agent_overrides_text)
-    if not custom and _masked_refusal(agents_list):
+    if not custom and _has_masked_password(agents_list):
         # Import All: every password must be in the backup (or in GS_IMPORT_AGENT_OVERRIDES / _PASSWORD_<TAG>), and
         # every other secret too (written into agents-config.yaml, or given through the agent overrides)
         raise HTTPException(status_code=400, detail=_masked_detail(agents_list, job.sealed))
@@ -4362,7 +4356,7 @@ def _validate_archive_body(contents: bytes, sealed: import_secrets.SealedImport)
     agents_text = _read_agents_config_text(contents, "validate-all", logs)
     agents_config, agents_list = _parse_agents_config(agents_text, "validate-all", allow_masked=True)
     summary = _settle_backup_secrets(contents, agents_list, sealed)
-    if _masked_refusal(agents_config):
+    if _has_masked_password(agents_config):
         raise HTTPException(status_code=400, detail=_masked_detail(agents_list, sealed))
     logs.extend(line for line in [summary, *sealed.warnings] if line)
 
@@ -4639,8 +4633,8 @@ def delete_import_upload(upload_id: Optional[str]) -> None:
 def _agent_summary(agent: Any, password: str, masked: Optional[list[str]] = None,
                    masked_note: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """What the Customize step shows of a backup agent: never a secret. ``masked``: its secrets other than the
-    password that the backup does not hold (field paths), and ``masked_note`` what the import does with them
-    (``maskedSecretsRefused``: it refuses the pipeline until they are given; ``maskedSecretsNote``: what it says)."""
+    password that the backup does not hold (field paths), and ``masked_note`` what the import says of them
+    (``maskedSecretsNote``: it refuses the pipeline until they are given, and how to give them)."""
     creds = agent.get("hostCredentials") if isinstance(agent.get("hostCredentials"), dict) else {}
     summary = {
         "agentType": agent.get("agentType"),
@@ -4673,8 +4667,7 @@ def _masked_secrets_note(agent: Any, sealed: Optional[import_secrets.SealedImpor
     unopened = [f for f in sealed.not_opened(agent) if f != import_secrets.PASSWORD_FIELD] if sealed else []
     sealed_hint = f" A sealed one opens when you {import_secrets.HOW_TO_OPEN}." if unopened else ""
     how = import_secrets.how_to_give_secrets()
-    return {"maskedSecretsRefused": True,
-            "maskedSecretsNote": f"The import refuses the pipeline until they are given: {how}.{sealed_hint}"}
+    return {"maskedSecretsNote": f"The import refuses the pipeline until they are given: {how}.{sealed_hint}"}
 
 
 def _agent_ref(agent: Any) -> tuple:
@@ -4944,7 +4937,7 @@ def _preview_agent(job: _ArchiveImport, agent: Dict[str, Any], pipeline_plan: An
     if agent.get("maskedSecrets"):
         line = (f"pipelines.{old_id}: agent {agent.get('agentTag')}: not exported in the backup (masked): "
                 f"{', '.join(agent['maskedSecrets'])}: {agent.get('maskedSecretsNote')}")
-        (errors if agent.get("maskedSecretsRefused", True) else warnings).append(line)
+        errors.append(line)
     return summary
 
 

@@ -166,7 +166,8 @@ class FakeHub:
     older one: 404), ``forbidden`` (one with the metadata export, not a SUPER_ADMIN: 403) or ``unreachable`` (no
     answer). ``refuse``: the status (400 or 403) the credentials PUT answers a sealed
     value with, as CoreHub does when it does not open there. Like CoreHub (its SmtpConfigurationDto requires the
-    field), it refuses SMTP settings that leave the password out."""
+    field), it refuses SMTP settings that leave the password out; it answers the SMTP settings saved last, their
+    password as its placeholder whether one is stored or not, and 404 before any."""
 
     def __init__(self, opens="missing", refuse=None):
         self.opens = opens
@@ -180,6 +181,10 @@ class FakeHub:
             return self._probe(body)
         if method == "PUT":
             return self._put(path, body)
+        if path == SMTP:
+            if not self.puts.get(SMTP):
+                raise _refusal(SMTP, "SMTP configuration not found", 404)
+            return dict(self.puts[SMTP][-1], password=HIDDEN)
         if path == "/pipelines" and method == "POST":
             return {"pipelineId": "new-1"}
         if path == "/pipelines":
@@ -482,7 +487,8 @@ class MaskedDetectionTests(unittest.TestCase):
 
     def test_masked_list_items_and_numbers_of_custom_credentials_are_found_and_dropped(self):
         custom = {"tunnels": [{"token": MASKED}, {"token": "kept"}], "secretList": [MASKED, "real"], "flag": True}
-        self.assertTrue(corehub.has_masked_custom_secret(custom))
+        self.assertEqual(["customHostCredentials.tunnels.0.token", "customHostCredentials.secretList.0"],
+                         import_secrets.not_exported_fields({"customHostCredentials": custom}))
         self.assertEqual({"tunnels": [{}, {"token": "kept"}], "secretList": ["real"], "flag": True},
                          corehub.drop_masked_custom_secrets(custom))
 
@@ -504,15 +510,22 @@ class MaskedDetectionTests(unittest.TestCase):
 
         config = {"pipelineName": "P", "agents": [_masked(_source_agent())]}
         config["agents"][0]["hostCredentials"]["password"] = "given"
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, logging.CRITICAL)
         with mock.patch.object(corehub, "configure_core_hub"), \
                 mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
-                mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"):
+                mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"), \
+                self.assertLogs(corehub.logger, level="WARNING") as logs:
             corehub.import_pipeline_config_only(token="tok", base_url="http://test", use_ssl=False,
                                                 skip_verify=False, config=config)
         puts = [body for method, path, body in calls if method == "PUT" and body]
         self.assertEqual(2, len(puts))
         self.assertNotIn(MASKED, repr(puts))
         self.assertEqual("given", puts[0]["hostCredentials"]["password"])
+        # Said, never silent (a duplicate gets them from Core Hub as its placeholder): the fields, never a value
+        left_out = [line for line in logs.output if "left out, to be entered in Core Hub" in line]
+        self.assertEqual(1, len(left_out), logs.output)
+        self.assertIn("hostCredentials.trustStorePassword", left_out[0])
 
 
 class _ArchiveCase(_Case):
@@ -770,7 +783,7 @@ class NotExportedSecretTests(_ArchiveCase):
         self.assertRefusalSaysHowAndWhy(job.errors[0])
         self.assertEqual({}, hub.puts)
 
-    def test_a_custom_import_refuses_the_pipeline_on_an_older_core_hub_saying_why(self):
+    def test_a_custom_import_refuses_the_pipeline_on_a_core_hub_without_seals_saying_why(self):
         hub = FakeHub(opens="missing")
         job = self._run(hub, _archive([_masked_but_password(), _target_agent()]),
                         agent_passwords={"aaaa1111": {"pg": "tgt-pass"}})
@@ -806,7 +819,6 @@ class NotExportedSecretTests(_ArchiveCase):
                 analysis = app._analyze_archive(contents)
                 mssql = {a["agentTag"]: a for a in analysis["pipelines"][0]["agents"]}["mssql"]
                 self.assertEqual(OTHER_FIELDS, mssql["maskedSecrets"])
-                self.assertTrue(mssql["maskedSecretsRefused"])
                 self.assertIn("The import refuses the pipeline until they are given", mssql["maskedSecretsNote"])
                 self.assertIn(NO_PLACEHOLDER, mssql["maskedSecretsNote"])
                 preview = app._preview_import(contents, import_plan.ImportPlan(), plan_env={})
@@ -1014,8 +1026,9 @@ class SmtpTests(_Case):
 
     def test_a_password_not_restored_is_kept_only_for_the_login_core_hub_has_it_for(self):
         """Core Hub binds the SMTP password it has to the server (whatever its case), port, connection security and
-        user it was entered for: settings sent without one for another login are stored without a password, which
-        the restore says. The stored settings are read before they are replaced; none, or no answer, warns of nothing."""
+        user it was entered for: settings sent without one for another login, or to a Core Hub with no SMTP settings,
+        are stored without a password, which the restore says. The stored settings are read before they are replaced
+        (their password is always Core Hub's placeholder); a Core Hub that does not answer warns of nothing."""
         def hub_with(stored):
             hub = FakeHub()
 
@@ -1027,12 +1040,14 @@ class SmtpTests(_Case):
                 return hub(path, method=method, **kwargs)
             return call, hub
 
+        another_login = "they are stored without a password, which has to be entered in Core Hub"
+        nothing_stored = "Core Hub has no SMTP settings, so no password to keep"
         cases = (
-            ("same login", {"smtpServer": "SMTP.example.com", "password": HIDDEN}, False),
-            ("another server", {"smtpServer": "mail.example.org", "password": HIDDEN}, True),
-            ("another user", {"smtpServer": "smtp.example.com", "username": "alerts", "password": HIDDEN}, True),
-            ("no password stored", {"smtpServer": "mail.example.org", "password": ""}, False),
-            ("no settings stored", _refusal(SMTP, "Not Found", 404), False),
+            ("same login", {"smtpServer": "SMTP.example.com", "password": HIDDEN}, None),
+            ("another server", {"smtpServer": "mail.example.org", "password": HIDDEN}, another_login),
+            ("another user", {"smtpServer": "smtp.example.com", "username": "alerts", "password": HIDDEN}, another_login),
+            ("no settings stored", _refusal(SMTP, "SMTP configuration not found", 404), nothing_stored),
+            ("no answer", TimeoutError("timed out"), None),
         )
         for function in ("notifications", "smtp"):
             for case, stored, warned in cases:
@@ -1042,10 +1057,29 @@ class SmtpTests(_Case):
                     self.assertEqual("restored", result["status"])
                     self.assertEqual("", hub.puts[SMTP][0]["password"])
                     if warned:
-                        self.assertIn("stored without a password, which has to be entered in Core Hub", result["warning"])
-                        self.assertIn("server, port, connection security and user", result["warning"])
+                        self.assertIn(warned, result["warning"])
+                        self.assertIn("The SMTP password was not restored", result["warning"])
                     else:
                         self.assertNotIn("warning", result)
+
+    def test_a_sealed_password_nobody_opens_for_another_login_says_both(self):
+        """The way to open the password, and that Core Hub keeps none for these settings: one warning does not hide
+        the other."""
+        sealed = SEALER.seal("smtp-pass-9", "smtp.password")
+        for function in ("notifications", "smtp"):
+            with self.subTest(function=function):
+                corehub_seal.reset_seal_support_cache()
+                hub = FakeHub(opens="missing")
+                hub(SMTP, method="PUT", body={"smtpServer": "mail.example.org", "password": "stored-pass"})
+
+                result = self._restore(function, sealed, hub)
+
+                self.assertEqual("", hub.puts[SMTP][-1]["password"])
+                self.assertIn("is sealed and was not opened", result["warning"])
+                self.assertIn("To restore it, give the storage key", result["warning"])
+                self.assertIn("they are stored without a password, which has to be entered in Core Hub",
+                              result["warning"])
+                self.assertNotIn("smtp-pass-9", repr(result))
 
     def test_the_fake_core_hub_refuses_smtp_settings_without_a_password_as_core_hub_does(self):
         with self.assertRaises(RuntimeError) as raised:
