@@ -582,8 +582,8 @@ class ArchiveImportTests(_ArchiveCase):
         self.assertIn("SOURCE agent mssql: hostCredentials.password, hostCredentials.trustStorePassword, ", detail)
         self.assertIn("specificConfiguration.connectionString (sealed, not opened)", detail)
         self.assertIn("this Core Hub cannot open them (it has no metadata export)", detail)
-        self.assertIn("or import into a Core Hub with the metadata export", detail)
-        self.assertIn("this Core Hub has no metadata export, and would store the placeholder as the secret itself", detail)
+        self.assertIn("write the other secrets into agents-config.yaml", detail)
+        self.assertIn(NO_PLACEHOLDER, detail)
         self.assertNotIn("2.3.2", detail)
         self.assertIn("GLUESYNC_STORAGE_KEY", detail)
         self.assertIn("GS_IMPORT_AGENT_PASSWORD_<TAG>", detail)
@@ -694,13 +694,8 @@ class ReservedVariableTests(_ArchiveCase):
 HIDDEN = "<hidden>"
 # The secrets of _source_agent() other than its password, as the import names them.
 OTHER_FIELDS = [field for field in CLEAR if field != "hostCredentials.password"]
-# The sources of an agent's connection with every secret but the password a Core Hub with the metadata export keeps
-# when it is sent its placeholder: what the credentials and specific configuration PUTs carry then.
-PLACEHOLDER_HOST = {"host": "db", "port": 1433, "username": "gs", "password": "host-pass-1",
-                    "trustStorePassword": HIDDEN, "keyStorePassword": "", "connectionString": HIDDEN}
-PLACEHOLDER_CUSTOM = {"logminerPassword": HIDDEN, "sasl.jaas.password": HIDDEN, "tunnels": [{"token": HIDDEN}],
-                      "authMode": "U2M"}
-PLACEHOLDER_SPECIFIC = {"connectionString": HIDDEN, "pollingIntervalMs": 1000}
+# Why the import never leaves a secret the backup does not hold to Core Hub (import_secrets._NO_PLACEHOLDER).
+NO_PLACEHOLDER = "Core Hub refuses its placeholder for a secret it has no stored value for"
 
 
 def _masked_but_password(password="host-pass-1"):
@@ -710,47 +705,22 @@ def _masked_but_password(password="host-pass-1"):
     return entry
 
 
-class PlaceholderTests(_ArchiveCase):
+
+class NotExportedSecretTests(_ArchiveCase):
     """A secret of an agent other than its password that the backup does not hold (a masked export, or a sealed one
-    nothing opened) goes to a Core Hub with the metadata export as its placeholder, <hidden>: Core Hub keeps the value
-    it has stored there, or stores none, and the import goes on, naming each field. An older Core Hub would store the
-    placeholder as the secret: the import refuses it there, as before, saying why and the two ways out. Never the
-    mask, and never <hidden> to a Core Hub that does not know it."""
+    nothing opened) is never sent to Core Hub, as the mask nor as its placeholder <hidden>: the import creates the
+    agents it binds, and a Core Hub with the metadata export (2.3.3.0 and later) refuses a placeholder it has no stored
+    value for, as an older one would store it as the secret. So the import refuses the agent before anything is
+    written, on every Core Hub, naming each field, why, and how to give it."""
 
-    def assertPlaceholdersSent(self, hub, credentials_index=0):
-        credentials = hub.puts[CREDENTIALS][credentials_index]
-        self.assertEqual(PLACEHOLDER_HOST, credentials["hostCredentials"])
-        self.assertEqual(PLACEHOLDER_CUSTOM, credentials["customHostCredentials"])
-        self.assertEqual([{"configuration": PLACEHOLDER_SPECIFIC}], hub.puts[SPECIFIC])
-        self.assertNotIn(MASKED, repr(hub.puts))
+    def assertRefusalSaysHowAndWhy(self, text):
+        self.assertIn("write the secrets into agents-config.yaml", text)
+        self.assertIn("customHostCredentials of the agent overrides", text)
+        self.assertIn(NO_PLACEHOLDER, text)
+        self.assertNotIn("import into a Core Hub with the metadata export", text)
 
-    def assertNamesEachField(self, text, sealed_not_opened=False):
-        suffix = " (sealed, not opened)" if sealed_not_opened else ""
-        self.assertIn("SOURCE agent mssql: not in the backup (masked): "
-                      + ", ".join(f"{field}{suffix}" for field in OTHER_FIELDS), text)
-        self.assertIn("Core Hub keeps the value it has stored for each", text)
-        self.assertIn("it stores none, and the secret must be entered in Core Hub", text)
-
-    def test_import_all_sends_core_hubs_placeholder_to_a_core_hub_with_the_metadata_export(self):
-        """Signed in as a SUPER_ADMIN (the seal probe answers) or as another user (403: the route exists)."""
-        for opens in ("seals", "forbidden"):
-            with self.subTest(opens=opens):
-                corehub_seal.reset_seal_support_cache()
-                hub = FakeHub(opens=opens)
-                os.environ["GS_IMPORT_AGENT_PASSWORD_MSSQL"] = "host-pass-1"
-                job = self._run(hub, _archive([_masked(_source_agent()), _target_agent()]))
-
-                self.assertEqual([], job.errors)
-                self.assertEqual(1, len(job.created_pipelines))
-                self.assertPlaceholdersSent(hub)
-                self.assertEqual(1, len(hub.probes()), "asked once")
-                self.assertEqual(1, len(job.warnings), job.warnings)
-                self.assertNamesEachField(job.warnings[0])
-                self.assertIn(job.warnings[0], app._report_lines(job))
-
-    def test_an_older_core_hub_refuses_import_all_says_why_and_never_gets_the_placeholder(self):
-        for opens, why in (("missing", "this Core Hub has no metadata export, and would store the placeholder as the secret itself"),
-                           ("unreachable", "Core Hub could not be asked whether it has the metadata export")):
+    def test_import_all_refuses_a_masked_secret_on_every_core_hub_naming_it_and_how_to_give_it(self):
+        for opens in ("seals", "forbidden", "missing", "unreachable"):
             with self.subTest(opens=opens):
                 corehub_seal.reset_seal_support_cache()
                 hub = FakeHub(opens=opens)
@@ -761,36 +731,44 @@ class PlaceholderTests(_ArchiveCase):
                 detail = raised.exception.detail
                 self.assertEqual(400, raised.exception.status_code)
                 self.assertIn("SOURCE agent mssql: " + ", ".join(OTHER_FIELDS), detail)
-                self.assertIn("write the secrets into agents-config.yaml", detail)
-                self.assertIn("or import into a Core Hub with the metadata export, which keeps the value it has "
-                              "stored for a secret sent as its placeholder", detail)
-                self.assertIn(why, detail)
+                self.assertRefusalSaysHowAndWhy(detail)
                 self.assertNotIn("hostCredentials.password", detail, "the password was given")
                 self.assertEqual({}, hub.puts, "nothing written: no placeholder, no mask")
 
-    def test_the_password_keeps_its_channels_and_its_refusal(self):
-        """A Core Hub with the metadata export keeps the other secrets: the password is still given, or refused."""
+    def test_the_password_keeps_its_channels_next_to_the_other_secrets(self):
         hub = FakeHub(opens="seals")
         with self.assertRaises(HTTPException) as raised:
             self._run(hub, _archive([_masked(_source_agent()), _target_agent()]))
         detail = raised.exception.detail
-        self.assertIn("SOURCE agent mssql: hostCredentials.password.", detail)
+        self.assertIn("SOURCE agent mssql: hostCredentials.password, " + ", ".join(OTHER_FIELDS), detail)
         self.assertIn("GS_IMPORT_AGENT_PASSWORD_<TAG>", detail)
-        self.assertNotIn("trustStorePassword", detail, "Core Hub keeps those")
-        self.assertNotIn("agents-config.yaml", detail)
+        self.assertIn("write the other secrets into agents-config.yaml", detail)
         self.assertEqual({}, hub.puts)
 
-    def test_a_custom_import_goes_on_with_sealed_secrets_nobody_opened(self):
-        """Not a SUPER_ADMIN: Core Hub opens no sealed value for this user, but keeps the stored secrets of those not
-        opened, sent as its placeholder; the password is typed in the Customize step."""
+    def test_given_in_agents_config_yaml_the_secrets_are_imported(self):
+        hub = FakeHub(opens="seals")
+        job = self._run(hub, _archive([_source_agent(), _target_agent()]))
+
+        self.assertEqual([], job.errors)
+        self.assertEqual(1, len(job.created_pipelines))
+        credentials = hub.puts[CREDENTIALS][0]
+        self.assertEqual("trust-pass-2", credentials["hostCredentials"]["trustStorePassword"])
+        self.assertNotIn(HIDDEN, repr(hub.puts))
+        self.assertNotIn(MASKED, repr(hub.puts))
+
+    def test_a_custom_import_refuses_the_pipeline_with_sealed_secrets_nobody_opened(self):
+        """Not a SUPER_ADMIN: Core Hub opens no sealed value for this user; the password typed in the Customize step
+        does not stand for the others."""
         hub = FakeHub(opens="forbidden")
         job = self._run(hub, _archive([_sealed(_source_agent()), _target_agent()]),
                         agent_passwords={"aaaa1111": {"mssql": "host-pass-1"}})
 
-        self.assertEqual([], job.errors)
-        self.assertPlaceholdersSent(hub)
-        warnings = "\n".join(job.warnings)
-        self.assertNamesEachField(warnings, sealed_not_opened=True)
+        self.assertEqual(1, len(job.errors), job.errors)
+        self.assertIn("not imported (no pipeline was created)", job.errors[0])
+        self.assertIn("SOURCE agent mssql: " + ", ".join(OTHER_FIELDS) + " (sealed, not opened)", job.errors[0])
+        self.assertIn("The sealed ones were not opened", job.errors[0])
+        self.assertRefusalSaysHowAndWhy(job.errors[0])
+        self.assertEqual({}, hub.puts)
 
     def test_a_custom_import_refuses_the_pipeline_on_an_older_core_hub_saying_why(self):
         hub = FakeHub(opens="missing")
@@ -798,33 +776,26 @@ class PlaceholderTests(_ArchiveCase):
                         agent_passwords={"aaaa1111": {"pg": "tgt-pass"}})
         self.assertEqual(1, len(job.errors))
         self.assertIn("not imported (no pipeline was created)", job.errors[0])
-        self.assertIn("would store the placeholder as the secret itself", job.errors[0])
-        self.assertIn("or import into a Core Hub with the metadata export", job.errors[0])
+        self.assertRefusalSaysHowAndWhy(job.errors[0])
         self.assertEqual({}, hub.puts)
 
-    def test_a_resume_binds_a_missing_agent_with_the_placeholder(self):
-        """A resumed pipeline that lacks an agent binds it, with its credentials, as a fresh import does."""
+    def test_a_resume_refuses_to_bind_a_missing_agent_with_a_masked_secret(self):
+        """A resumed pipeline that lacks an agent binds it, with its credentials, as a fresh import does: a new agent."""
         existing = [{"agentId": "a-tgt", "agentType": "TARGET", "agentTag": "pg"}]
-        for opens, refused in (("seals", False), ("missing", True)):
+        for opens in ("seals", "missing"):
             with self.subTest(opens=opens):
                 corehub_seal.reset_seal_support_cache()
                 hub = FakeHub(opens=opens)
                 with mock.patch.object(app, "_resume_pipeline_config", return_value={"agents": list(existing)}):
                     job = self._run(hub, _archive([_masked_but_password(), _target_agent()]),
                                     resume_pipeline_id="p-old")
-                if refused:
-                    self.assertTrue(any("would store the placeholder as the secret itself" in error
-                                        for error in job.errors), job.errors)
-                    self.assertNotIn(CREDENTIALS, hub.puts)
-                    continue
-                self.assertEqual(PLACEHOLDER_HOST, hub.puts[CREDENTIALS][0]["hostCredentials"])
-                self.assertEqual(PLACEHOLDER_CUSTOM, hub.puts[CREDENTIALS][0]["customHostCredentials"])
-                self.assertNotIn(MASKED, repr(hub.puts))
-                self.assertTrue(any("Core Hub keeps the value it has stored" in w for w in job.warnings), job.warnings)
+                self.assertTrue(any(NO_PLACEHOLDER in error for error in job.errors), job.errors)
+                self.assertNotIn(CREDENTIALS, hub.puts)
+                self.assertNotIn(HIDDEN, repr(hub.puts))
 
-    def test_the_analysis_preview_and_validation_say_what_becomes_of_them(self):
+    def test_the_analysis_preview_and_validation_say_the_import_refuses_them(self):
         agents = [_masked_but_password(), _target_agent()]
-        for opens, refused in (("seals", False), ("forbidden", False), ("missing", True)):
+        for opens in ("seals", "forbidden", "missing"):
             with self.subTest(opens=opens), contextlib.ExitStack() as stack:
                 corehub_seal.reset_seal_support_cache()
                 hub = FakeHub(opens=opens)
@@ -835,29 +806,19 @@ class PlaceholderTests(_ArchiveCase):
                 analysis = app._analyze_archive(contents)
                 mssql = {a["agentTag"]: a for a in analysis["pipelines"][0]["agents"]}["mssql"]
                 self.assertEqual(OTHER_FIELDS, mssql["maskedSecrets"])
-                self.assertEqual(refused, mssql["maskedSecretsRefused"])
+                self.assertTrue(mssql["maskedSecretsRefused"])
+                self.assertIn("The import refuses the pipeline until they are given", mssql["maskedSecretsNote"])
+                self.assertIn(NO_PLACEHOLDER, mssql["maskedSecretsNote"])
                 preview = app._preview_import(contents, import_plan.ImportPlan(), plan_env={})
                 problems, warnings = "\n".join(preview["errors"]), "\n".join(preview["warnings"])
-                if refused:
-                    self.assertIn("The import refuses the pipeline until they are given", mssql["maskedSecretsNote"])
-                    self.assertIn("would store the placeholder as the secret itself", mssql["maskedSecretsNote"])
-                    self.assertIn("agent mssql: not exported in the backup (masked)", problems)
-                    self.assertNotIn("agent mssql", warnings)
-                    with self.assertRaises(HTTPException) as raised:
-                        app._validate_archive(contents)
-                    self.assertIn("would store the placeholder as the secret itself", raised.exception.detail)
-                    continue
-                self.assertIn("Core Hub keeps the value it has stored for each", mssql["maskedSecretsNote"])
-                self.assertIn("must be entered in Core Hub", mssql["maskedSecretsNote"])
-                self.assertNotIn("agent mssql: not exported", problems)
-                self.assertIn("pipelines.aaaa1111: agent mssql: not exported in the backup (masked): "
-                              + ", ".join(OTHER_FIELDS), warnings)
-                self.assertIn("Core Hub keeps the value it has stored for each", warnings)
-                result = app._validate_archive(contents)
-                self.assertNamesEachField(result.message)
+                self.assertIn("agent mssql: not exported in the backup (masked)", problems)
+                self.assertNotIn("agent mssql", warnings)
+                with self.assertRaises(HTTPException) as raised:
+                    app._validate_archive(contents)
+                self.assertRefusalSaysHowAndWhy(raised.exception.detail)
                 self.assertEqual({}, hub.puts, "nothing is written")
 
-    def test_the_headless_importer_imports_and_its_dry_run_warns(self):
+    def test_the_headless_importer_refuses_and_its_dry_run_says_why(self):
         os.environ.update({"GS_COREHUB_PASSWORD": "pw", "GS_IMPORT_AGENT_PASSWORD_MSSQL": "host-pass-1"})
         contents = _archive([_masked(_source_agent()), _target_agent()])
         for flags in (("--dry-run",), ()):
@@ -871,53 +832,38 @@ class PlaceholderTests(_ArchiveCase):
                 for patcher in self._patches(hub):
                     stack.enter_context(patcher)
                 printed = stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+                errors = stack.enter_context(mock.patch("sys.stderr", new_callable=io.StringIO))
                 stack.callback(state.clear_auth)
                 code = import_backup.main([path, "--base-url", "http://test", *flags])
-                if flags:
-                    self.assertIn("WARNING: pipelines.aaaa1111: agent mssql: not exported in the backup (masked)",
-                                  printed.getvalue())
-                    self.assertNotIn("PROBLEM: pipelines.aaaa1111: agent mssql: not exported", printed.getvalue())
-                    self.assertEqual({}, hub.puts)
-                    continue
-                self.assertEqual(0, code, printed.getvalue())
-                self.assertPlaceholdersSent(hub)
-                self.assertIn("Core Hub keeps the value it has stored for each", printed.getvalue())
+                said = printed.getvalue() + errors.getvalue()
+                self.assertNotEqual(0, code, said)
+                self.assertIn(NO_PLACEHOLDER, said)
+                self.assertEqual({}, hub.puts)
 
-    def test_what_is_sent_holds_the_placeholder_never_the_mask(self):
+    def test_what_is_sent_leaves_out_what_the_backup_does_not_hold_never_the_mask(self):
         entry = _masked(_source_agent())
         entry["specificConfiguration"]["nested"] = {"token": MASKED, "a": 1, "list": [{"apiKey": HIDDEN}]}
         entry["specificConfiguration"]["banner"] = MASKED  # not a secret's key: a value like any other, kept
-        host = import_secrets.with_placeholders(entry["hostCredentials"], "hostCredentials")
-        self.assertEqual({key: value for key, value in PLACEHOLDER_HOST.items() if key != "password"}, host,
-                         "a password the backup does not hold is left out: it has channels of its own")
-        self.assertEqual(PLACEHOLDER_CUSTOM,
-                         import_secrets.with_placeholders(entry["customHostCredentials"], "customHostCredentials"))
-        self.assertEqual({"connectionString": HIDDEN, "pollingIntervalMs": 1000, "banner": MASKED,
-                          "nested": {"token": HIDDEN, "a": 1, "list": [{"apiKey": HIDDEN}]}},
-                         import_secrets.with_placeholders(entry["specificConfiguration"], "specificConfiguration"))
+        self.assertEqual({"host": "db", "port": 1433, "username": "gs", "keyStorePassword": ""},
+                         import_secrets.without_not_exported(entry["hostCredentials"], "hostCredentials"))
+        self.assertEqual({"pollingIntervalMs": 1000, "banner": MASKED, "nested": {"a": 1, "list": [{}]}},
+                         import_secrets.without_not_exported(entry["specificConfiguration"], "specificConfiguration"))
 
-    def test_a_config_import_sends_the_placeholder_only_when_asked(self):
-        for keep in (True, False):
-            with self.subTest(keep=keep):
-                calls = []
+    def test_a_config_import_never_sends_a_placeholder_or_the_mask(self):
+        calls = []
 
-                def fetch(path, method="GET", body=None, **kwargs):
-                    calls.append((method, path, body))
-                    return {"pipelineId": "new-1"} if (method, path) == ("POST", "/pipelines") else {}
+        def fetch(path, method="GET", body=None, **kwargs):
+            calls.append((method, path, body))
+            return {"pipelineId": "new-1"} if (method, path) == ("POST", "/pipelines") else {}
 
-                config = {"pipelineName": "P", "agents": [_masked_but_password()]}
-                with mock.patch.object(corehub, "configure_core_hub"), \
-                        mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
-                        mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"):
-                    corehub.import_pipeline_config_only(token="tok", base_url="http://test", use_ssl=False,
-                                                        skip_verify=False, config=config, keep_stored_secrets=keep)
-                credentials, specific = [body for method, path, body in calls if method == "PUT" and body]
-                self.assertNotIn(MASKED, repr(calls))
-                self.assertEqual(keep, HIDDEN in repr(calls))
-                if keep:
-                    self.assertEqual(PLACEHOLDER_HOST, credentials["hostCredentials"])
-                    self.assertEqual({"configuration": PLACEHOLDER_SPECIFIC}, specific)
-
+        config = {"pipelineName": "P", "agents": [_masked_but_password()]}
+        with mock.patch.object(corehub, "configure_core_hub"), \
+                mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
+                mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"):
+            corehub.import_pipeline_config_only(token="tok", base_url="http://test", use_ssl=False,
+                                                skip_verify=False, config=config)
+        self.assertNotIn(MASKED, repr(calls))
+        self.assertNotIn(HIDDEN, repr(calls))
 
 class ExactMaskImportTests(_ArchiveCase):
     """Only exactly ``*******`` (the only mask an export ever wrote) and ``<hidden>`` stand for a secret left out:
@@ -1065,6 +1011,41 @@ class SmtpTests(_Case):
                 self.assertEqual("restored", result["status"])
                 self.assertIn("smtp.password", result["warning"])
                 self.assertIn("Core Hub keeps the password it has", result["warning"])
+
+    def test_a_password_not_restored_is_kept_only_for_the_login_core_hub_has_it_for(self):
+        """Core Hub binds the SMTP password it has to the server (whatever its case), port, connection security and
+        user it was entered for: settings sent without one for another login are stored without a password, which
+        the restore says. The stored settings are read before they are replaced; none, or no answer, warns of nothing."""
+        def hub_with(stored):
+            hub = FakeHub()
+
+            def call(path, method="GET", **kwargs):
+                if path == SMTP and method == "GET":
+                    if isinstance(stored, Exception):
+                        raise stored
+                    return dict(stored)
+                return hub(path, method=method, **kwargs)
+            return call, hub
+
+        cases = (
+            ("same login", {"smtpServer": "SMTP.example.com", "password": HIDDEN}, False),
+            ("another server", {"smtpServer": "mail.example.org", "password": HIDDEN}, True),
+            ("another user", {"smtpServer": "smtp.example.com", "username": "alerts", "password": HIDDEN}, True),
+            ("no password stored", {"smtpServer": "mail.example.org", "password": ""}, False),
+            ("no settings stored", _refusal(SMTP, "Not Found", 404), False),
+        )
+        for function in ("notifications", "smtp"):
+            for case, stored, warned in cases:
+                with self.subTest(function=function, case=case):
+                    fetch, hub = hub_with(stored)
+                    result = self._restore(function, MASKED, fetch)
+                    self.assertEqual("restored", result["status"])
+                    self.assertEqual("", hub.puts[SMTP][0]["password"])
+                    if warned:
+                        self.assertIn("stored without a password, which has to be entered in Core Hub", result["warning"])
+                        self.assertIn("server, port, connection security and user", result["warning"])
+                    else:
+                        self.assertNotIn("warning", result)
 
     def test_the_fake_core_hub_refuses_smtp_settings_without_a_password_as_core_hub_does(self):
         with self.assertRaises(RuntimeError) as raised:

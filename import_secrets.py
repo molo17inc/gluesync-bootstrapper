@@ -35,13 +35,12 @@ treated as not exported: it becomes the mask an export writes, and is handled as
 A secret its export left out (exactly ``*******``, or CoreHub's ``<hidden>``) is any secret of CoreHub's rule
 (``utils.sealed_secrets.write_secrets``): the TLS passwords, the connection string and the secrets of the custom
 credentials and of the specific configuration as well as the password. None of them is ever sent to CoreHub as the
-mask. The password has channels of its own (agent overrides, ``GS_IMPORT_AGENT_PASSWORD_<TAG>``, the passwords of the
-Customize step): without one the import refuses the agent, naming the field. Any other one is sent as CoreHub's
-placeholder ``<hidden>`` to a CoreHub that knows it (one with the metadata export, whose seal probe answers, whatever
-the user's role): it keeps the secret it has stored at that place, and stores none where it has none (then the secret
-must be entered in CoreHub), and the import says so for each field. An older CoreHub would store the placeholder as the
-secret itself: the import refuses the agent then, naming the field, why, and the two ways out (the secret written into
-agents-config.yaml, or an import into a CoreHub with the metadata export).
+mask, nor as CoreHub's placeholder ``<hidden>``: the import creates the agents it binds, and CoreHub 2.3.3.0 and later
+refuses a placeholder no stored value replaces, as a new connection or a new specific configuration has none, while an
+older one would store the placeholder as the secret itself. So the import refuses the
+agent before anything is created, naming each field and how to give it: the password through its own channels (agent
+overrides, ``GS_IMPORT_AGENT_PASSWORD_<TAG>``, the passwords of the Customize step), any other one written into
+agents-config.yaml (custom credentials also through the agent overrides).
 """
 
 import re
@@ -99,21 +98,15 @@ HOW_TO_OPEN = (f"{_HOW_TO_GIVE_KEY}, or import into a Core Hub that can open sea
 _HOW_TO_GIVE_PASSWORD = ("give the password in the Customize step, agent_passwords, passwordRef or "
                          "GS_IMPORT_AGENT_PASSWORD_<TAG>")
 _HOW_TO_GIVE_SECRETS = ("write {which} secrets into agents-config.yaml (custom credentials also through the "
-                        "customHostCredentials of the agent overrides), or import into a Core Hub with the metadata "
-                        "export, which keeps the value it has stored for a secret sent as its placeholder")
+                        "customHostCredentials of the agent overrides)")
+# Why a secret the backup does not hold is never sent as CoreHub's placeholder: the import binds new agents.
+_NO_PLACEHOLDER = ("the import creates the agents it binds, and Core Hub refuses its placeholder for a secret it has no "
+                   "stored value for (2.3.3.0 and later), as a new connection has none, or, older, would store the "
+                   "placeholder as the secret itself")
 HOW_TO_GIVE = f"{_HOW_TO_GIVE_PASSWORD}, and {_HOW_TO_GIVE_SECRETS.format(which='the other')}"
 _SEALED_REFUSAL = re.compile(r"sealed|does not open", re.IGNORECASE)
 _MAX_REASON = 300
 
-# What a CoreHub with the metadata export reads in an agent's host credentials (the connection string included), and
-# at any depth of its custom credentials and specific configuration, as "keep the secret stored here": the value stored
-# at the same place is kept, and none is stored where none is (a new connection). An older CoreHub stores it as the
-# secret itself (but for password, trustStorePassword, keyStorePassword and certificatePassword when one is stored).
-PLACEHOLDER = COREHUB_HIDDEN_SECRET
-# What becomes of the secrets of an agent other than its password that the backup does not hold, sent as PLACEHOLDER.
-KEPT_BY_COREHUB = (f"sent as Core Hub's placeholder ({PLACEHOLDER}), so Core Hub keeps the value it has stored for "
-                   "each; where it has none (a new connection), it stores none, and the secret must be entered in "
-                   "Core Hub")
 # What tells, in the secrets-warnings.txt of a backup, that a storage key typed for its export sealed it
 # (export_secrets.GIVEN_KEY_NOTE, which an export writes once it has sealed a value with such a key).
 TYPED_KEY_MARKER = "sealed with the storage key given for this export"
@@ -193,32 +186,6 @@ def without_not_exported(values: Any, section: str) -> Dict[str, Any]:
         return {key: value for key, value in values.items()
                 if not (key in SECRET_HOST_CREDENTIALS and is_not_exported(value))}
     return _without_in_map(values)
-
-
-def _placeholder_in_value(key: str, value: Any, any_key: bool) -> Any:
-    if isinstance(value, dict):
-        return {k: _placeholder_in_value(str(k), v, any_key) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_placeholder_in_value(key, item, any_key) for item in value]
-    if is_not_exported(value) and (any_key or is_secret_value(key, value)):
-        return PLACEHOLDER
-    return value
-
-
-def with_placeholders(values: Any, section: str) -> Dict[str, Any]:
-    """A copy of the host credentials, custom credentials or specific configuration of an agent with every secret its
-    export left out (as :func:`not_exported_fields` finds them) replaced by CoreHub's placeholder, so that a CoreHub
-    with the metadata export keeps the secret it has stored there, or stores none: never the mask. Only for such a
-    CoreHub (``SealedImport.corehub_keeps_placeholders``): an older one would store the placeholder as the secret.
-
-    The password the export left out is left out instead, as :func:`without_not_exported` does: it has channels of its
-    own, and the import refuses an agent whose password it does not have before anything is sent."""
-    if not isinstance(values, dict):
-        return {}
-    if section == HOST_CREDENTIALS:
-        return {key: PLACEHOLDER if key in SECRET_HOST_CREDENTIALS and is_not_exported(value) else value
-                for key, value in values.items() if not (key == "password" and is_not_exported(value))}
-    return {key: _placeholder_in_value(str(key), value, section == CUSTOM_CREDENTIALS) for key, value in values.items()}
 
 
 def _dicts(items: Any) -> List[Dict[str, Any]]:
@@ -317,25 +284,6 @@ class SealedImport:
     def corehub_opens(self) -> bool:
         """Whether CoreHub opens the sealed values it receives (asked once, and only with a session)."""
         return self._corehub_support() == corehub_seal.SEALS
-
-    def corehub_keeps_placeholders(self) -> bool:
-        """Whether CoreHub reads its placeholder (``<hidden>``) in an agent's credentials, custom credentials and
-        specific configuration as "keep the secret stored here": a CoreHub with the metadata export, whose seal route
-        answers whatever the user's role (SEALS, or NOT_SUPER_ADMIN). An older one (UNSUPPORTED) stores the
-        placeholder as the secret; one that could not be asked, or was not asked, is not taken to know it."""
-        return self._corehub_support() in (corehub_seal.SEALS, corehub_seal.NOT_SUPER_ADMIN)
-
-    def why_no_placeholders(self) -> str:
-        """Why the secrets of an agent other than its password that the backup does not hold are not sent as CoreHub's
-        placeholder (``corehub_keeps_placeholders`` is False): said after the ways out (``how_to_give_secrets``)."""
-        return {
-            _NOT_ASKED: ("Core Hub was not asked whether it has the metadata export (no session), and one without it "
-                         "would store the placeholder as the secret itself"),
-            corehub_seal.UNREACHABLE: ("Core Hub could not be asked whether it has the metadata export (it could not "
-                                       "be reached, or answered with an error: see the log; import again), and one "
-                                       "without it would store the placeholder as the secret itself"),
-        }.get(self._corehub_support(), ("this Core Hub has no metadata export, and would store the placeholder as the "
-                                        "secret itself"))
 
     def _key_tried(self) -> bool:
         """Whether every sealed value was tried with a key given for the job (one given, and AES-GCM to open it)."""
@@ -487,47 +435,26 @@ def _agent_line(entry: Dict[str, Any], fields: List[str], unopened: List[str]) -
     return f"{agent_label(entry)}: {'; '.join(parts)}"
 
 
-def how_to_give_secrets(sealed: Optional[SealedImport], which: str = "the") -> str:
-    """What to do about the secrets of an agent other than its password that the backup does not hold, when CoreHub
-    cannot be sent its placeholder for them: the two ways out, and why."""
-    why = sealed.why_no_placeholders() if sealed is not None else ("Core Hub was not asked whether it has the metadata "
-                                                                    "export, and one without it would store the "
-                                                                    "placeholder as the secret itself")
-    return f"{_HOW_TO_GIVE_SECRETS.format(which=which)}: {why}"
+def how_to_give_secrets(which: str = "the") -> str:
+    """What to do about the secrets of an agent other than its password that the backup does not hold, and why the
+    import cannot leave them to CoreHub."""
+    return f"{_HOW_TO_GIVE_SECRETS.format(which=which)}: {_NO_PLACEHOLDER}"
 
 
-def _how_to_give(fields: List[str], sealed: Optional[SealedImport]) -> str:
+def _how_to_give(fields: List[str]) -> str:
     """What to do about the masked ``fields`` (of every agent): the password has channels of its own."""
     has_password = PASSWORD_FIELD in fields
     hows = [_HOW_TO_GIVE_PASSWORD] if has_password else []
     if any(field != PASSWORD_FIELD for field in fields):
-        hows.append(how_to_give_secrets(sealed, "the other" if has_password else "the"))
+        hows.append(how_to_give_secrets("the other" if has_password else "the"))
     return ", and ".join(hows)
 
 
-def refused_fields(entry: Any, sealed: Optional[SealedImport]) -> List[str]:
-    """The secrets of an agent entry the backup does not hold (field paths) that the import refuses the agent for: its
-    password, unless given through its own channels (the overrides and passwords applied to ``entry`` before), and
-    every other one unless CoreHub keeps a secret sent as its placeholder (then those are sent so:
-    :func:`placeholder_fields`). CoreHub is asked only for an entry with such another one."""
-    fields = not_exported_fields(entry)
-    if any(field != PASSWORD_FIELD for field in fields) and sealed is not None and sealed.corehub_keeps_placeholders():
-        return [field for field in fields if field == PASSWORD_FIELD]
-    return fields
-
-
-def placeholder_fields(entry: Any, sealed: Optional[SealedImport]) -> List[str]:
-    """The secrets of an agent entry other than its password that the backup does not hold and the import sends as
-    CoreHub's placeholder (:func:`with_placeholders`): every one for a CoreHub that keeps them, else none (the import
-    refuses the agent for them: :func:`refused_fields`)."""
-    others = [field for field in not_exported_fields(entry) if field != PASSWORD_FIELD]
-    return others if others and sealed is not None and sealed.corehub_keeps_placeholders() else []
-
-
-def placeholder_warning(entry: Dict[str, Any], fields: List[str], sealed: Optional[SealedImport]) -> str:
-    """What an import says of the ``fields`` of an agent entry it sends as CoreHub's placeholder (each one named)."""
-    named = sealed.described(entry, fields) if sealed is not None else fields
-    return f"{agent_label(entry)}: not in the backup (masked): {', '.join(named)}: {KEPT_BY_COREHUB}."
+def refused_fields(entry: Any) -> List[str]:
+    """The secrets of an agent entry the backup does not hold (field paths) that the import refuses the agent for:
+    every one, the password unless given through its own channels (the overrides and passwords applied to ``entry``
+    before), as none can be left to CoreHub (``_NO_PLACEHOLDER``)."""
+    return not_exported_fields(entry)
 
 
 def not_exported_message(agents: List[Any], sealed: Optional[SealedImport]) -> str:
@@ -537,7 +464,7 @@ def not_exported_message(agents: List[Any], sealed: Optional[SealedImport]) -> s
     all_fields: List[str] = []
     sealed_left = False
     for entry in agents:
-        fields = refused_fields(entry, sealed)
+        fields = refused_fields(entry)
         if not fields:
             continue
         not_opened = sealed.not_opened(entry) if sealed is not None else []
@@ -548,7 +475,7 @@ def not_exported_message(agents: List[Any], sealed: Optional[SealedImport]) -> s
     if not lines:
         return ""
     message = (f"not exported in the backup (masked): {'; '.join(lines)}. To import, "
-               f"{_how_to_give(all_fields, sealed)}.")
+               f"{_how_to_give(all_fields)}.")
     if sealed_left:
         message += f" The sealed ones were not opened: {sealed.why_not_opened()}; to restore them, {HOW_TO_OPEN}."
     return message
@@ -557,8 +484,9 @@ def not_exported_message(agents: List[Any], sealed: Optional[SealedImport]) -> s
 def smtp_payload(payload: Dict[str, Any], sealed: SealedImport) -> Tuple[Dict[str, Any], Optional[str]]:
     """The SMTP settings to send CoreHub, and a warning when their password is not restored.
 
-    A password the export left out (or none) is sent blank, so CoreHub keeps the one it has: never left out, which
-    CoreHub refuses with the whole configuration. A sealed one is opened here, or sent as it is to a CoreHub that opens
+    A password the export left out (or none) is sent blank, so CoreHub keeps the one it has when the settings log in
+    as the stored ones do (``corehub._smtp_password_not_kept`` warns otherwise): never left out, which CoreHub refuses
+    with the whole configuration. A sealed one is opened here, or sent as it is to a CoreHub that opens
     it, or else sent blank as well, with the warning.
     """
     written = dict(payload)

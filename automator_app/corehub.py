@@ -3176,7 +3176,8 @@ def import_smtp_settings(
     """Restore SMTP configuration from a previously exported dict (smtp.yaml of the full CoreHub backup).
 
     The password is sent only when it is a real one: masked (``*******``, ``<hidden>``) or missing it is sent blank,
-    so CoreHub keeps the one it has (CoreHub refuses SMTP settings without a password field); sealed it is opened with
+    so CoreHub keeps the one it has for the same login, which a warning says otherwise (CoreHub refuses SMTP settings
+    without a password field); sealed it is opened with
     the storage key given for this restore, or passed to a CoreHub that opens it, or else sent blank too (the result's
     ``summary`` says so). ``sealed``: the sealed secrets of this restore (one when None).
     """
@@ -3217,17 +3218,51 @@ def _put_smtp_settings(payload: Any, token: str) -> None:
     put_sealed_config(_SMTP_CONFIG_PATH, token, payload, fields, "the SMTP settings")
 
 
+# What CoreHub binds the SMTP password it has stored to (SmtpConfigurationDto.logsInAs): settings sent without a
+# password keep it only when they log in as the stored ones do.
+_SMTP_LOGIN_FIELDS = ("smtpServer", "portNumber", "secureConnection", "username")
+_SMTP_PASSWORD_NOT_KEPT = ("Core Hub keeps the SMTP password it has only for the server, port, connection security "
+                           "and user it was entered for, and the restored settings change them: they are stored "
+                           "without a password, which has to be entered in Core Hub")
+
+
+def _smtp_login(settings: Dict[str, Any]) -> tuple:
+    """The login of SMTP settings as CoreHub compares it: the server whatever its case, the port, the connection
+    security and the user."""
+    server = settings.get("smtpServer")
+    return (server.lower() if isinstance(server, str) else server,) + tuple(settings.get(f) for f in _SMTP_LOGIN_FIELDS[1:])
+
+
+def _smtp_password_not_kept(payload: Any, token: str) -> Optional[str]:
+    """Why CoreHub keeps no password for SMTP settings sent without one (blank): the password it has is for another
+    login. None when it keeps it, has none, or cannot be asked (only a warning is at stake). Asked before the PUT,
+    which replaces the stored settings."""
+    if not isinstance(payload, dict) or payload.get("password") != import_secrets.SMTP_KEEP_STORED_PASSWORD:
+        return None
+    try:
+        stored = fetch_core_hub(_SMTP_CONFIG_PATH, token=token)
+    except Exception as error:  # pylint: disable=broad-except  # no stored settings (404), or no answer
+        logger.debug("The stored SMTP settings could not be read to compare their login: %s", error)
+        return None
+    if not isinstance(stored, dict) or not stored.get("password") or _smtp_login(stored) == _smtp_login(payload):
+        return None
+    return _SMTP_PASSWORD_NOT_KEPT
+
+
 def _put_smtp_restoring_the_rest(payload: Any, token: str) -> Optional[str]:
     """PUT the SMTP settings. When CoreHub refuses their sealed password (it does not open there), PUT them again
     with the password blank, so the rest is restored and CoreHub keeps the password it has: the warning returned says
-    so."""
+    so. Sent without a password for another login than the stored one, CoreHub keeps none: the warning says that."""
+    not_kept = _smtp_password_not_kept(payload, token)
     try:
         _put_smtp_settings(payload, token)
-        return None
+        return f"The SMTP password was not restored: {not_kept}." if not_kept else None
     except import_secrets.SealedSecretRefused as refused:
-        _put_smtp_settings(dict(payload, password=import_secrets.SMTP_KEEP_STORED_PASSWORD), token)
-        return (f"{refused}. The other SMTP settings were restored without it: Core Hub keeps the password it "
-                "has.")
+        blank = dict(payload, password=import_secrets.SMTP_KEEP_STORED_PASSWORD)
+        not_kept = _smtp_password_not_kept(blank, token)
+        _put_smtp_settings(blank, token)
+        kept = not_kept or "Core Hub keeps the password it has"
+        return f"{refused}. The other SMTP settings were restored without it: {kept}."
 
 
 def put_sealed_config(path: str, token: str, body: Any, fields: List[str], subject: str) -> Any:
@@ -4932,10 +4967,8 @@ def _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, cred
 
 def _bind_config_agent(
     token, pipeline_id, conf_agent, bound_agents, credentials_pending, continue_on_credentials_failure,
-    keep_stored_secrets=False,
 ):
-    """Bind one configured agent to the pipeline and apply its settings (body of import_pipeline_config_only's loop).
-    ``keep_stored_secrets``: see import_pipeline_config_only."""
+    """Bind one configured agent to the pipeline and apply its settings (body of import_pipeline_config_only's loop)."""
     agent_type = conf_agent.get("agentType") or ""
     agent_tag = conf_agent.get("agentTag")
     agent_user_tag = conf_agent.get("agentUserTag") or agent_tag
@@ -4961,17 +4994,11 @@ def _bind_config_agent(
     bound_agents.append(f"{agent_type.upper()} {agent_tag} (id={agent_id})")
 
     # Extract certificate info before processing credentials.
-    # A masked secret of the backup is no value, never sent as the mask: left out, or (keep_stored_secrets) sent as
-    # CoreHub's placeholder, which a CoreHub with the metadata export reads as "keep the secret stored here"
-    if keep_stored_secrets:
-        host_credentials = import_secrets.with_placeholders(conf_agent.get("hostCredentials"),
-                                                            import_secrets.HOST_CREDENTIALS)
-        custom_host_credentials = import_secrets.with_placeholders(conf_agent.get("customHostCredentials"),
-                                                                   import_secrets.CUSTOM_CREDENTIALS)
-    else:
-        host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
-                                                               import_secrets.HOST_CREDENTIALS)
-        custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
+    # A masked secret of the backup is no value: never sent as the mask, nor as CoreHub's placeholder, which CoreHub
+    # refuses for a new agent (the import refuses an agent with one before anything is created): left out.
+    host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
+                                                           import_secrets.HOST_CREDENTIALS)
+    custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
     # An HTTP agent discovers its Courier definitions: they must exist before it is configured.
     custom_host_credentials = _restore_courier_block(token, pipeline_id, agent_id, conf_agent, custom_host_credentials)
 
@@ -5001,8 +5028,8 @@ def _bind_config_agent(
 
     # Apply specific configuration if present. Sent even when the credentials are pending: whether
     # CoreHub takes it without working credentials is not known, so a refusal is recorded, not fatal.
-    settle = import_secrets.with_placeholders if keep_stored_secrets else import_secrets.without_not_exported
-    specific_conf = settle(conf_agent.get("specificConfiguration"), import_secrets.SPECIFIC_CONFIGURATION)
+    specific_conf = import_secrets.without_not_exported(conf_agent.get("specificConfiguration"),
+                                                        import_secrets.SPECIFIC_CONFIGURATION)
     if specific_conf:
         _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, credentials_pending)
 
@@ -5098,14 +5125,12 @@ def import_pipeline_config_only(
     on_existing_name: str = "suffix",
     cleanup_on_failure: bool = False,
     continue_on_credentials_failure: bool = False,
-    keep_stored_secrets: bool = False,
 ) -> Dict[str, Any]:
     """Create a pipeline and bind agents from a single config object.
 
-    ``keep_stored_secrets``: a secret of an agent other than its password that the config does not hold (``*******``,
-    ``<hidden>``) is sent as CoreHub's placeholder, so that CoreHub keeps the value it has stored there, or stores none.
-    Only for a CoreHub with the metadata export (the caller asks it: ``SealedImport.corehub_keeps_placeholders``): an
-    older one stores the placeholder as the secret. Without it such a secret is left out (as before).
+    A secret of an agent that the config does not hold (``*******``, ``<hidden>``) is left out: never sent as the
+    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds (callers refuse such an
+    agent before calling, naming the field).
 
     ``continue_on_credentials_failure`` (env GS_IMPORT_CONTINUE_ON_CREDENTIALS_FAILURE): a credentials PUT that
     fails on a connection error or a 5xx no longer stops the import: the agent is listed under
@@ -5167,7 +5192,7 @@ def import_pipeline_config_only(
 
             _bind_config_agent(
                 token, pipeline_id, conf_agent, bound_agents, credentials_pending,
-                continue_on_credentials_failure, keep_stored_secrets=keep_stored_secrets,
+                continue_on_credentials_failure,
             )
 
     except Exception as exc:
