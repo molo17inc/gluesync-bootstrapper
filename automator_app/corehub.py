@@ -3168,7 +3168,7 @@ def import_smtp_settings(
 
     The password is sent only when it is a real one: masked (``*******``, ``<hidden>``) or missing it is sent blank,
     so CoreHub keeps the one it has for the same login, which a warning says otherwise (CoreHub refuses SMTP settings
-    without a password field); sealed it is opened with
+    without a password field; given empty, it is sent empty, without the warning); sealed it is opened with
     the storage key given for this restore, or passed to a CoreHub that opens it, or else sent blank too (the result's
     ``summary`` says so). ``sealed``: the sealed secrets of this restore (one when None).
     """
@@ -3182,10 +3182,11 @@ def import_smtp_settings(
 
     payload = _unwrap_value_if_needed(smtp)
     warning = None
+    check_login = not _smtp_password_given_empty(payload)
     if isinstance(payload, dict):
         payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token))
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token, check_login))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore SMTP settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
@@ -3212,11 +3213,11 @@ def _put_smtp_settings(payload: Any, token: str) -> None:
 # What CoreHub binds the SMTP password it has stored to (SmtpConfigurationDto.logsInAs): settings sent without a
 # password keep it only when they log in as the stored ones do.
 _SMTP_LOGIN_FIELDS = ("smtpServer", "portNumber", "secureConnection", "username")
-_SMTP_PASSWORD_NOT_KEPT = ("Core Hub keeps the SMTP password it has only for the server, port, connection security "
-                           "and user it was entered for, and the restored settings change them: they are stored "
-                           "without a password, which has to be entered in Core Hub")
-_SMTP_NOTHING_STORED = ("Core Hub has no SMTP settings, so no password to keep: they are stored without one, which has "
-                        "to be entered in Core Hub")
+_SMTP_PASSWORD_NOT_KEPT = ("The SMTP password was not kept: Core Hub keeps the one it has only for the server, port, "
+                           "connection security and user it was entered for, and the restored settings change them, "
+                           "so they are stored without a password, which has to be entered in Core Hub")
+_SMTP_NOTHING_STORED = ("The SMTP password was not kept: Core Hub has no SMTP settings, so no password to keep, and "
+                        "they are stored without one, which has to be entered in Core Hub")
 
 
 def _smtp_login(settings: Dict[str, Any]) -> tuple:
@@ -3234,7 +3235,7 @@ def _smtp_password_not_kept(payload: Any, token: str) -> Optional[str]:
     if not isinstance(payload, dict) or payload.get("password") != import_secrets.SMTP_KEEP_STORED_PASSWORD:
         return None
     try:
-        stored = fetch_core_hub(_SMTP_CONFIG_PATH, token=token)
+        stored = fetch_core_hub(_SMTP_CONFIG_PATH, token=token, expected_error_statuses={404})
     except Exception as error:  # pylint: disable=broad-except  # only a warning is at stake
         if status_of(error) == 404:
             return _SMTP_NOTHING_STORED
@@ -3250,20 +3251,28 @@ def _joined_warnings(*warnings: Optional[str]) -> Optional[str]:
     return " ".join(warning for warning in warnings if warning) or None
 
 
-def _put_smtp_restoring_the_rest(payload: Any, token: str) -> Optional[str]:
+def _smtp_password_given_empty(settings: Any) -> bool:
+    """Whether the backup gives the SMTP password empty (a server that asks for none): nothing to keep then. Missing,
+    masked or sealed, it is left out, and CoreHub keeps the one it has only for the stored login."""
+    return isinstance(settings, dict) and settings.get("password") == ""
+
+
+def _put_smtp_restoring_the_rest(payload: Any, token: str, check_login: bool = True) -> Optional[str]:
     """PUT the SMTP settings. When CoreHub refuses their sealed password (it does not open there), PUT them again
     with the password blank, so the rest is restored and CoreHub keeps the password it has: the warning returned says
-    so. Sent without a password for another login than the stored one, CoreHub keeps none: the warning says that."""
-    not_kept = _smtp_password_not_kept(payload, token)
+    so. Sent without a password for another login than the stored one, CoreHub keeps none: the warning says that,
+    unless ``check_login`` is False (the backup gives the password empty: there is none to keep)."""
+    not_kept = _smtp_password_not_kept(payload, token) if check_login else None
     try:
         _put_smtp_settings(payload, token)
-        return f"The SMTP password was not restored: {not_kept}." if not_kept else None
+        return f"{not_kept}." if not_kept else None
     except import_secrets.SealedSecretRefused as refused:
         blank = dict(payload, password=import_secrets.SMTP_KEEP_STORED_PASSWORD)
         not_kept = _smtp_password_not_kept(blank, token)
         _put_smtp_settings(blank, token)
-        kept = not_kept or "Core Hub keeps the password it has"
-        return f"{refused}. The other SMTP settings were restored without it: {kept}."
+        if not_kept:
+            return f"{refused}. The other SMTP settings were restored without it. {not_kept}."
+        return f"{refused}. The other SMTP settings were restored without it: Core Hub keeps the one it has."
 
 
 def put_sealed_config(path: str, token: str, body: Any, fields: List[str], subject: str) -> Any:
@@ -3310,9 +3319,10 @@ def import_global_notifications(
     if not isinstance(payload, dict) or not payload:
         return {"status": "skipped", "reason": "no globalNotifications in backup"}
 
+    check_login = not _smtp_password_given_empty(payload)
     payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token))
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token, check_login))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore global notification settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
@@ -4997,11 +5007,8 @@ def _bind_config_agent(
 
     # Extract certificate info before processing credentials.
     # A masked secret of the backup is no value: never sent as the mask, nor as CoreHub's placeholder, which CoreHub
-    # refuses for a new agent (the import refuses an agent with one before anything is created): left out.
-    left_out = import_secrets.not_exported_fields(conf_agent)
-    if left_out:
-        logger.warning("Agent %s: secrets the config does not hold are left out, to be entered in Core Hub: %s",
-                       agent_tag, ", ".join(left_out))
+    # refuses for a new agent (the import refuses an agent with one before anything is created): left out, which the
+    # result's warnings say (_left_out_warnings).
     host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
                                                            import_secrets.HOST_CREDENTIALS)
     custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
@@ -5112,6 +5119,20 @@ def _create_config_only_pipeline(token, pipeline_name):
     return pipeline_id
 
 
+def _left_out_warnings(agents_cfg: List[Any], pipeline_name: str) -> List[str]:
+    """The secrets of the agents that the config does not hold, which the import leaves out (field paths, never a
+    value), logged: they are to be entered in Core Hub."""
+    warnings = []
+    for conf_agent in agents_cfg:
+        left_out = import_secrets.not_exported_fields(conf_agent) if isinstance(conf_agent, dict) else []
+        if left_out:
+            warnings.append(f"Agent {conf_agent.get('agentTag')}: secrets the config does not hold were left out, "
+                            f"to be entered in Core Hub: {', '.join(left_out)}")
+    for warning in warnings:
+        logger.warning("%s (pipeline %s)", warning, pipeline_name)
+    return warnings
+
+
 def _sign_in_warnings(agents_cfg: List[Any], pipeline_name: str) -> List[str]:
     """The connections of a restored pipeline a user must sign in to, logged. A warning, never a failure: the
     agents are restored, their connections just have no sign-in yet."""
@@ -5135,8 +5156,8 @@ def import_pipeline_config_only(
     """Create a pipeline and bind agents from a single config object.
 
     A secret of an agent that the config does not hold (``*******``, ``<hidden>``) is left out: never sent as the
-    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds, and a warning in the log
-    names it. The import of a backup refuses such an agent before calling, naming the field; ``duplicate_pipeline``
+    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds, and the result's
+    ``warnings`` name it. The import of a backup refuses such an agent before calling, naming the field; ``duplicate_pipeline``
     does not: the credentials it reads from CoreHub hold the placeholder for every secret but the password it is
     given, so the new agents get none of those, and they are entered in CoreHub.
 
@@ -5192,6 +5213,7 @@ def import_pipeline_config_only(
 
     bound_agents: List[str] = []
     credentials_pending: List[Dict[str, Any]] = []
+    left_out = _left_out_warnings(agents_cfg, pipeline_name)
     try:
         # Bind each configured agent to the pipeline and apply its settings
         for conf_agent in agents_cfg:
@@ -5210,7 +5232,7 @@ def import_pipeline_config_only(
     result = {
         "pipelineId": pipeline_id,
         "pipelineName": pipeline_name,
-        "warnings": _sign_in_warnings(agents_cfg, pipeline_name),
+        "warnings": left_out + _sign_in_warnings(agents_cfg, pipeline_name),
     }
     if credentials_pending:
         result["credentialsPending"] = credentials_pending
@@ -5426,6 +5448,7 @@ def duplicate_pipeline(
         raise RuntimeError(f"Failed to create duplicated pipeline: {exc}") from exc
 
     new_pipeline_id = result.get("pipelineId")
+    import_warnings = result.get("warnings") or []
     entity_clone_status = "skipped"
     entity_clone_errors: list[str] = []
     udf_clone_status = "skipped"
@@ -5589,6 +5612,7 @@ def duplicate_pipeline(
         "udfCloneStatus": udf_clone_status,
         "udfCloneErrors": udf_clone_errors or None,
         "entityCloneDetailedErrors": detailed_entity_errors or None,
+        "warnings": import_warnings or None,
     }
 
 

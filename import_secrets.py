@@ -99,8 +99,8 @@ HOW_TO_OPEN = (f"{_HOW_TO_GIVE_KEY}, or import into a Core Hub that can open sea
 _HOW_TO_GIVE_PASSWORD = ("give the password in the Customize step, agent_passwords, passwordRef or "
                          "GS_IMPORT_AGENT_PASSWORD_<TAG>")
 _HOW_TO_GIVE_SECRETS = ("write {which} secrets into agents-config.yaml (custom credentials also through the "
-                        "customHostCredentials of the agent overrides, but for a key named password, pwd or pass, "
-                        "which the overrides refuse)")
+                        "customHostCredentials of the agent overrides, but for a top-level key named password, pwd "
+                        "or pass, which the overrides refuse)")
 # Why a secret the backup does not hold is never sent as CoreHub's placeholder: the import binds new agents.
 _NO_PLACEHOLDER = ("the import creates the agents it binds, and Core Hub refuses its placeholder for a secret it has no "
                    "stored value for (2.3.3.0 and later), as a new connection has none, or, older, would store the "
@@ -181,7 +181,8 @@ def _without_in_value(key: str, value: Any) -> Any:
 
 def without_not_exported(values: Any, section: str) -> Dict[str, Any]:
     """A copy of the host credentials or of the specific configuration of an agent without the secrets its export
-    left out: CoreHub would store the placeholder as the secret itself."""
+    left out: CoreHub refuses its placeholder for a secret it has no stored value for (2.3.3.0 and later), as a new
+    connection has none, or, older, would store the placeholder (or the mask) as the secret itself."""
     if not isinstance(values, dict):
         return {}
     if section == HOST_CREDENTIALS:
@@ -499,8 +500,7 @@ def smtp_payload(payload: Dict[str, Any], sealed: SealedImport) -> Tuple[Dict[st
         return written, None
     written["password"] = SMTP_KEEP_STORED_PASSWORD
     return written, (f"The SMTP password ({SMTP_PASSWORD_FIELD}) is sealed and was not opened "
-                     f"({sealed.why_not_opened()}): it was not restored, Core Hub keeps the password it has for the "
-                     f"same server, port, connection security and user. To restore it, {HOW_TO_OPEN}, or enter it in "
+                     f"({sealed.why_not_opened()}): it was not restored. To restore it, {HOW_TO_OPEN}, or enter it in "
                      "Core Hub.")
 
 

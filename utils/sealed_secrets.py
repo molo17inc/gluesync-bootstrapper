@@ -315,8 +315,9 @@ def sealed_values(node: Any, path: str) -> Iterator[Tuple[str, Location, str]]:
 def open_sealed(node: Any, path: str, opener: Optional[Opener]) -> List[str]:
     """Opens in place the sealed values under ``node`` (found at ``path``) that ``opener`` can open.
 
-    Returns the field paths it left sealed (no opener, or sealed with another storage key): the caller passes those
-    on to CoreHub, or treats them as not exported.
+    Returns the field paths it left sealed (no opener, or sealed with another storage key). It checks that what an
+    export sealed opens back with a key; the import settles each value itself (``import_secrets.SealedImport``: opened,
+    passed on to CoreHub, or not exported).
     """
     unopened: List[str] = []
     for field, (container, key), sealed in list(sealed_values(node, path)):

@@ -4832,7 +4832,7 @@ def _planned_targets(planned: Any, entities: list) -> list:
 
 
 def _preview_pipeline(job: _ArchiveImport, analysed: Dict[str, Any], text: str, existing_by_name: Dict[str, str],
-                      reserved: set, errors: list[str], warnings: list[str]) -> Dict[str, Any]:
+                      reserved: set, errors: list[str]) -> Dict[str, Any]:
     plan = job.plan
     old_id = analysed["oldId"]
     pipeline_plan = plan.pipeline(old_id)
@@ -4871,7 +4871,7 @@ def _preview_pipeline(job: _ArchiveImport, analysed: Dict[str, Any], text: str, 
             or "default"
     passwords = job.agent_passwords.get(old_id, {})
     _check_agent_refs(analysed, pipeline_plan, passwords, old_id, errors)
-    out["agents"] = [_preview_agent(job, agent, pipeline_plan, passwords, old_id, errors, warnings)
+    out["agents"] = [_preview_agent(job, agent, pipeline_plan, passwords, old_id, errors)
                      for agent in analysed["agents"]]
     return out
 
@@ -4925,7 +4925,7 @@ def _agent_password_state(job: _ArchiveImport, agent: Dict[str, Any], entry: Dic
 
 
 def _preview_agent(job: _ArchiveImport, agent: Dict[str, Any], pipeline_plan: Any, passwords: Dict[str, str],
-                   old_id: str, errors: list[str], warnings: list[str]) -> Dict[str, Any]:
+                   old_id: str, errors: list[str]) -> Dict[str, Any]:
     refs = {str(agent.get("agentTag") or ""), str(agent.get("agentId") or "")} - {""}
     folded_refs = {r.casefold() for r in refs}
     entry = next((v for k, v in pipeline_plan.agents.items() if k in refs or k.casefold() in folded_refs), {})
@@ -4987,7 +4987,7 @@ def _preview_import(contents: bytes, plan: import_plan.ImportPlan,
     texts = {str(_resolve_pipeline_identity(text, stem)[0]): text
              for _n, stem, text in _archive_pipeline_members(contents)}
     warnings = list(analysis.get("warnings") or [])
-    pipelines = [_preview_pipeline(job, item, texts[item["oldId"]], existing_by_name, reserved, errors, warnings)
+    pipelines = [_preview_pipeline(job, item, texts[item["oldId"]], existing_by_name, reserved, errors)
                  for item in analysis["pipelines"]]
     selected = [p for p in pipelines if p.get("import")]
     if not selected:

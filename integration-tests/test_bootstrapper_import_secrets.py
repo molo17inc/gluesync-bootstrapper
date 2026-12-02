@@ -508,24 +508,27 @@ class MaskedDetectionTests(unittest.TestCase):
             calls.append((method, path, body))
             return {"pipelineId": "new-1"} if (method, path) == ("POST", "/pipelines") else {}
 
-        config = {"pipelineName": "P", "agents": [_masked(_source_agent())]}
-        config["agents"][0]["hostCredentials"]["password"] = "given"
-        logging.disable(logging.NOTSET)
-        self.addCleanup(logging.disable, logging.CRITICAL)
+        # What a duplicate sends: Core Hub's placeholder for every secret but the password it is given
+        agent = _source_agent()
+        agent["hostCredentials"]["trustStorePassword"] = HIDDEN
+        agent["customHostCredentials"] = {"oauth": {"clientId": "cid", "clientSecret": HIDDEN}}
+        agent["specificConfiguration"]["apiKey"] = HIDDEN
+        config = {"pipelineName": "P", "agents": [agent]}
         with mock.patch.object(corehub, "configure_core_hub"), \
                 mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
-                mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"), \
-                self.assertLogs(corehub.logger, level="WARNING") as logs:
-            corehub.import_pipeline_config_only(token="tok", base_url="http://test", use_ssl=False,
-                                                skip_verify=False, config=config)
+                mock.patch.object(corehub, "_add_agent_to_pipeline_via_corehub", return_value="agent-1"):
+            result = corehub.import_pipeline_config_only(token="tok", base_url="http://test", use_ssl=False,
+                                                         skip_verify=False, config=config)
         puts = [body for method, path, body in calls if method == "PUT" and body]
         self.assertEqual(2, len(puts))
-        self.assertNotIn(MASKED, repr(puts))
-        self.assertEqual("given", puts[0]["hostCredentials"]["password"])
-        # Said, never silent (a duplicate gets them from Core Hub as its placeholder): the fields, never a value
-        left_out = [line for line in logs.output if "left out, to be entered in Core Hub" in line]
-        self.assertEqual(1, len(left_out), logs.output)
-        self.assertIn("hostCredentials.trustStorePassword", left_out[0])
+        self.assertNotIn(HIDDEN, repr(puts))
+        self.assertEqual({"oauth": {"clientId": "cid"}}, puts[0]["customHostCredentials"])
+        # Said, never silent: the fields, never a value
+        left_out = [line for line in result["warnings"] if "left out, to be entered in Core Hub" in line]
+        self.assertEqual(1, len(left_out), result["warnings"])
+        for field in ("hostCredentials.trustStorePassword", "customHostCredentials.oauth.clientSecret",
+                      "specificConfiguration.apiKey"):
+            self.assertIn(field, left_out[0])
 
 
 class _ArchiveCase(_Case):
@@ -1022,7 +1025,10 @@ class SmtpTests(_Case):
                 self.assertEqual([""], [put["password"] for put in hub.puts[SMTP]])
                 self.assertEqual("restored", result["status"])
                 self.assertIn("smtp.password", result["warning"])
-                self.assertIn("Core Hub keeps the password it has", result["warning"])
+                # The fake Core Hub has no SMTP settings yet: nothing to keep, and the warning says so, once
+                self.assertIn("Core Hub has no SMTP settings, so no password to keep", result["warning"])
+                self.assertNotIn("keeps the password it has", result["warning"])
+                self.assertEqual(1, result["warning"].count("was not restored"))
 
     def test_a_password_not_restored_is_kept_only_for_the_login_core_hub_has_it_for(self):
         """Core Hub binds the SMTP password it has to the server (whatever its case), port, connection security and
@@ -1058,9 +1064,34 @@ class SmtpTests(_Case):
                     self.assertEqual("", hub.puts[SMTP][0]["password"])
                     if warned:
                         self.assertIn(warned, result["warning"])
-                        self.assertIn("The SMTP password was not restored", result["warning"])
+                        self.assertIn("The SMTP password was not kept", result["warning"])
                     else:
                         self.assertNotIn("warning", result)
+
+    def test_the_stored_settings_are_read_with_their_404_expected(self):
+        """A Core Hub without SMTP settings answers 404: an answer, not a failure for the log."""
+        for function in ("notifications", "smtp"):
+            with self.subTest(function=function):
+                hub, asked = FakeHub(), []
+
+                def call(path, method="GET", **kwargs):
+                    if path == SMTP and method == "GET":
+                        asked.append(kwargs.get("expected_error_statuses"))
+                    return hub(path, method=method, **kwargs)
+
+                self.assertIn("Core Hub has no SMTP settings", self._restore(function, MASKED, call)["warning"])
+                self.assertEqual(1, len(asked))
+                self.assertIn(404, asked[0])
+
+    def test_a_password_the_backup_gives_empty_is_not_compared_with_the_stored_login(self):
+        """An SMTP server that asks for no password: the backup gives it empty, and there is nothing to keep."""
+        for function in ("notifications", "smtp"):
+            with self.subTest(function=function):
+                hub = FakeHub()
+                hub(SMTP, method="PUT", body={"smtpServer": "mail.example.org", "password": "stored-pass"})
+                result = self._restore(function, "", hub)
+                self.assertEqual({"status": "restored"}, result)
+                self.assertEqual("", hub.puts[SMTP][-1]["password"])
 
     def test_a_sealed_password_nobody_opens_for_another_login_says_both(self):
         """The way to open the password, and that Core Hub keeps none for these settings: one warning does not hide
@@ -1126,7 +1157,7 @@ class SmtpTests(_Case):
                 self.assertEqual("smtp.example.com", puts[1]["smtpServer"])
                 self.assertIn("could not open the sealed secret(s) smtp.password of the SMTP settings",
                               result["warning"])
-                self.assertIn("Core Hub keeps the password it has", result["warning"])
+                self.assertIn("Core Hub keeps the one it has", result["warning"])
                 self.assertNotIn("smtp-pass-9", repr(result))
 
     def test_the_archive_import_warns_about_an_smtp_password_it_could_not_restore(self):

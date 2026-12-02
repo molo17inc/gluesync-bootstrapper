@@ -92,6 +92,41 @@ class AgentOverridesTests(unittest.TestCase):
         self.assertIn("customHostCredentials.fetchSize=250", lines)
         self.assertIn("'host': 'bastion'", lines)
 
+    def test_a_nested_custom_secret_given_through_the_overrides_keeps_the_rest_of_its_map(self):
+        """The refusal of a masked nested secret names its path: an override that names only that key fills it in,
+        and the other keys of the map stay as the backup has them."""
+        items = [{"agentId": "d1", "agentTag": "databricks", "agentType": "TARGET",
+                  "hostCredentials": {"host": "db", "username": "u", "password": "pw"},
+                  "customHostCredentials": {"authMode": "OAUTH",
+                                            "oauth": {"clientId": "cid-1", "tokenUrl": "https://idp/t",
+                                                      "clientSecret": "*******"}}}]
+        overrides = agent_overrides.load(json.dumps({"databricks": {"customHostCredentials": {
+            "oauth": {"clientSecret": "S3"}}}}), env={})
+
+        lines = agent_overrides.apply(items, overrides, env={})
+
+        self.assertEqual({"authMode": "OAUTH", "oauth": {"clientId": "cid-1", "tokenUrl": "https://idp/t",
+                                                         "clientSecret": "S3"}},
+                         items[0]["customHostCredentials"])
+        self.assertEqual(["Agent override: TARGET agent databricks (id d1): customHostCredentials.oauth.clientSecret=***"], lines)
+
+    def test_a_value_given_for_one_the_backup_does_not_hold_is_masked_whatever_its_key(self):
+        """The import refuses a masked custom value under any key, and the overrides are a way to give it: the change
+        line masks it even when its key names no secret."""
+        items = [{"agentId": "k1", "agentTag": "kafka", "agentType": "TARGET",
+                  "hostCredentials": {"host": "k", "username": "u", "password": "pw"},
+                  "customHostCredentials": {"sasl.jaas.config": "*******", "acks": "all"}}]
+        jaas = 'org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="S3CR3T";'
+        overrides = agent_overrides.load(json.dumps({"kafka": {"customHostCredentials": {
+            "sasl.jaas.config": jaas, "acks": "1"}}}), env={})
+
+        lines = "\n".join(agent_overrides.apply(items, overrides, env={}))
+
+        self.assertEqual(jaas, items[0]["customHostCredentials"]["sasl.jaas.config"])
+        self.assertNotIn("S3CR3T", lines)
+        self.assertIn("customHostCredentials.sasl.jaas.config=***", lines)
+        self.assertIn("customHostCredentials.acks=1", lines)
+
     def test_password_in_json_is_refused(self):
         with self.assertRaises(agent_overrides.AgentOverrideError):
             agent_overrides.load('{"mssql-ct": {"password": "x"}}', env={})

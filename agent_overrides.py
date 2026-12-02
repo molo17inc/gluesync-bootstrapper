@@ -50,6 +50,7 @@ import os
 import re
 from typing import Any, Dict, List, Mapping, Optional
 
+import import_secrets
 from utils.redact import redact
 from utils.storage_key import STORAGE_KEY_ENV
 
@@ -224,6 +225,39 @@ def _overridden_credentials(creds: Dict[str, Any], entry: Dict[str, Any], change
         creds[target] = value
 
 
+def _merged_custom(current: Any, given: Any, path: str, changed: List[str]) -> Any:
+    """``given`` laid over ``current``, the backup's value at ``path``: a map is merged key by key, so an override
+    names only what it changes (a nested secret the backup does not hold, say); anything else replaces the value.
+    Each change is noted in ``changed``, its value masked when it is a secret (see :func:`_shown`)."""
+    if isinstance(given, dict) and isinstance(current, dict):
+        merged = dict(current)
+        for key, value in given.items():
+            merged[key] = _merged_custom(current.get(key), value, f"{path}.{key}", changed)
+        return merged
+    if current != given:
+        changed.append(f"{path}={_shown(path, current, given)}")
+    return given
+
+
+def _holds_left_out(value: Any) -> bool:
+    """Whether ``value`` is, or holds at any depth, a secret an export left out (``*******``, ``<hidden>``)."""
+    if isinstance(value, dict):
+        return any(_holds_left_out(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_holds_left_out(item) for item in value)
+    return import_secrets.is_not_exported(value)
+
+
+def _shown(path: str, current: Any, given: Any) -> Any:
+    """What the change line, which reaches the log and the import's notes, shows of ``given``: masked whole when it
+    replaces a secret the backup does not hold, whatever its key (the import refuses any such value, and the overrides
+    are a way to give it), else with the secrets its keys name masked, at any depth."""
+    if _holds_left_out(current):
+        return "***"
+    key = path.rsplit(".", 1)[-1]
+    return redact({key: given})[key]
+
+
 def _apply_to_agent(agent: Dict[str, Any], entry: Dict[str, Any], env: Mapping[str, str]) -> Optional[str]:
     """Apply one agent's override and password, in place; the change line (no password), or None."""
     label = _agent_label(agent)
@@ -237,14 +271,9 @@ def _apply_to_agent(agent: Dict[str, Any], entry: Dict[str, Any], env: Mapping[s
     elif entry.get("passwordEnv"):
         raise AgentOverrideError(f"{label}: passwordEnv names {password_var}, which is not set")
     if "customHostCredentials" in entry:
-        custom = dict(agent.get("customHostCredentials") or {})
-        for ck, cv in entry["customHostCredentials"].items():
-            if custom.get(ck) != cv:
-                # The change line goes to the log and the import's notes: a secret it carries shows masked, at any
-                # depth (the overrides are a way to give a custom secret a backup does not hold).
-                changed.append(f"customHostCredentials.{ck}={redact({ck: cv})[ck]}")
-            custom[ck] = cv
-        agent["customHostCredentials"] = custom
+        custom = agent.get("customHostCredentials") if isinstance(agent.get("customHostCredentials"), dict) else {}
+        agent["customHostCredentials"] = _merged_custom(custom, entry["customHostCredentials"],
+                                                        "customHostCredentials", changed)
     if not changed:
         return None
     agent["hostCredentials"] = creds
