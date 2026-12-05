@@ -2,6 +2,57 @@ import { initCustomImport, getCustomImportPasswords } from './custom_import.js';
 import { initEntityImport } from './entity_import.js';
 import { initGs1Import } from './gs1_import.js';
 import { createLogPanel } from './log_panel.js';
+
+// What an export could not do with its secrets (masked instead of sealed, the public default key): a JSON list the
+// Automator sends in this header next to the download (the archive lists them too).
+const EXPORT_WARNINGS_HEADER = 'X-Gluesync-Export-Warnings';
+
+function exportWarnings(response) {
+  try {
+    const warnings = JSON.parse(response.headers.get(EXPORT_WARNINGS_HEADER) || '[]');
+    return Array.isArray(warnings) ? warnings.map(String) : [];
+  } catch (err) {
+    console.warn('Unreadable export warnings header', err);
+    return [];
+  }
+}
+
+/**
+ * The storage key typed for an export ('' without "Include secrets" or without a key). It decides alone the key that
+ * seals the export, and Core Hub is not asked: a key mistyped in its hidden field would seal secrets that open
+ * nowhere, so it is typed twice and an export whose two entries differ is refused (Error).
+ */
+function typedExportKey(includeSecrets, key, confirmation) {
+  if (!includeSecrets || (!key && !confirmation)) return '';
+  if (key !== confirmation) {
+    throw new Error('The two storage keys typed differ: type the same key in both fields, or leave both empty');
+  }
+  return key;
+}
+
+/**
+ * Download an export by POST: the options travel in the body, and so does the storage key, never in a URL
+ * (proxies and logs keep URLs). The key is sent only with "Include secrets", and the page does not keep it.
+ */
+async function postExport(url, { includeSecrets = false, storageKey = '' } = {}, fallbackFilename, failure) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      include_secrets: includeSecrets,
+      storage_key: includeSecrets && storageKey ? storageKey : null,
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    const reason = typeof detail.detail === 'string' ? detail.detail : '';
+    throw new Error(reason || `${failure}: ${response.status} ${response.statusText}`);
+  }
+  const blob = await response.blob();
+  const filename = response.headers.get('Content-Disposition')?.split('filename=')[1]?.replace(/"/g, '') || fallbackFilename;
+  return { blob, filename, warnings: exportWarnings(response) };
+}
+
 const api = {
   async getState() {
     const res = await fetch('/api/state');
@@ -17,20 +68,9 @@ const api = {
     }
     return res.json();
   },
-  async exportPipelineFull(pipelineId, includeSecrets = false) {
-    const params = new URLSearchParams();
-    if (includeSecrets) {
-      params.append('include_secrets', 'true');
-    }
-    const query = params.toString();
-    const url = `/api/export/pipeline/${encodeURIComponent(pipelineId)}/full${query ? '?' + query : ''}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Full backup export failed: ${response.status} ${response.statusText}`);
-    }
-    const blob = await response.blob();
-    const filename = response.headers.get('Content-Disposition')?.split('filename=')[1]?.replace(/"/g, '') || `pipeline_${pipelineId}_backup.zip`;
-    return { blob, filename };
+  async exportPipelineFull(pipelineId, options = {}) {
+    return postExport(`/api/export/pipeline/${encodeURIComponent(pipelineId)}/full`, options,
+      `pipeline_${pipelineId}_backup.zip`, 'Full backup export failed');
   },
   async login(payload) {
     const res = await fetch('/api/login', {
@@ -121,35 +161,12 @@ const api = {
       || 'template.yaml';
     return { blob, filename };
   },
-  async exportPipeline(pipelineId, includeSecrets = false) {
-    const params = new URLSearchParams();
-    if (includeSecrets) {
-      params.append('include_secrets', 'true');
-    }
-    const query = params.toString();
-    const url = `/api/export/pipeline/${encodeURIComponent(pipelineId)}${query ? '?' + query : ''}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Export failed: ${response.status} ${response.statusText}`);
-    }
-    const blob = await response.blob();
-    const filename = response.headers.get('Content-Disposition')?.split('filename=')[1]?.replace(/"/g, '') || 'backup.yaml';
-    return { blob, filename };
+  async exportPipeline(pipelineId, options = {}) {
+    return postExport(`/api/export/pipeline/${encodeURIComponent(pipelineId)}`, options, 'backup.yaml',
+      'Export failed');
   },
-  async exportAllPipelines(includeSecrets = false) {
-    const params = new URLSearchParams();
-    if (includeSecrets) {
-      params.append('include_secrets', 'true');
-    }
-    const query = params.toString();
-    const url = `/api/export/all-pipelines${query ? '?' + query : ''}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Export all failed: ${response.status} ${response.statusText}`);
-    }
-    const blob = await response.blob();
-    const filename = response.headers.get('Content-Disposition')?.split('filename=')[1]?.replace(/"/g, '') || 'pipeline_backups.zip';
-    return { blob, filename };
+  async exportAllPipelines(options = {}) {
+    return postExport('/api/export/all-pipelines', options, 'pipeline_backups.zip', 'Export all failed');
   },
   async exportAiSettings(includeSecrets, passphrase, currentPassword) {
     const response = await fetch('/api/export/ai-settings', {
@@ -196,11 +213,15 @@ const api = {
     }
     return res.json();
   },
-  async importAll(file, autoDeployAgents = true, agentPasswords = null) {
+  async importAll(file, autoDeployAgents = true, agentPasswords = null, storageKey = '') {
     const form = new FormData();
     form.append('file', file);
     if (agentPasswords && Object.keys(agentPasswords).length) {
       form.append('agent_passwords', JSON.stringify(agentPasswords));
+    }
+    // In the body only, for this import only: it opens the sealed secrets of the backup.
+    if (storageKey) {
+      form.append('storageKey', storageKey);
     }
     const res = await fetch('/api/import/all', {
       method: 'POST',
@@ -212,9 +233,12 @@ const api = {
     }
     return res.json();
   },
-  async validateAll(file) {
+  async validateAll(file, storageKey = '') {
     const form = new FormData();
     form.append('file', file);
+    if (storageKey) {
+      form.append('storageKey', storageKey);
+    }
     const res = await fetch('/api/import/validate-all', {
       method: 'POST',
       body: form,
@@ -1111,6 +1135,22 @@ async function checkAutomatorVersion() {
 
 function paraphraseImportError(raw) {
   const text = String(raw || '');
+  if (/refuses its placeholder for a secret it has no stored value for/i.test(text)) {
+    // Secrets other than the passwords that the backup leaves out: no Core Hub keeps them for the agents the import
+    // creates, and no field of the page takes them.
+    const sealedHint = /not opened/i.test(text)
+      ? ' A sealed one opens with the Core Hub storage key the backup was sealed with, entered above.'
+      : '';
+    return 'This backup leaves out secrets other than the passwords (TLS passwords, connection strings, secrets of '
+      + 'the custom credentials or of the specific configuration), and no Core Hub can keep them for the agents the '
+      + 'import creates. Write them into agents-config.yaml (secrets of the custom credentials also through the agent '
+      + `overrides); a masked password is entered with Customize.${sealedHint} The log has the details.`;
+  }
+  if (/sealed/i.test(text)) {
+    return 'This backup has sealed secrets that were not opened. Enter the Core Hub storage key the backup was '
+      + 'sealed with (the key typed for its export, else that of the Core Hub that exported it) and try again, or use '
+      + 'Customize to enter the SOURCE/TARGET passwords. The log has the details.';
+  }
   if (/masked|password|\*{3,}|agent_passwords/i.test(text)) {
     return 'This backup has masked passwords. Use Customize to enter SOURCE/TARGET passwords, then Preview and Import selected.';
   }
@@ -1217,6 +1257,9 @@ function bindEvents() {
   const exportForm = document.getElementById('export-form');
   const exportPipelineSelect = document.getElementById('export-pipeline-id');
   const includeSecretsCheckbox = document.getElementById('include-secrets-checkbox');
+  const exportStorageKeyInput = document.getElementById('export-storage-key');
+  const exportStorageKeyConfirmInput = document.getElementById('export-storage-key-confirm');
+  const importStorageKeyInput = document.getElementById('import-storage-key');
   const bulkForm = document.getElementById('bulk-form');
   const bulkPipelineSelect = document.getElementById('bulk-pipeline-id');
   const bulkSchemaSelect = document.getElementById('bulk-source-schema');
@@ -1837,7 +1880,51 @@ function bindEvents() {
 
   }
 
+  // The export options: the storage key goes with "Include secrets" only, in the request body, once typed twice
+  // alike (else an Error, which the export shows instead of starting).
+  const exportOptions = () => {
+    const includeSecrets = includeSecretsCheckbox?.checked || false;
+    const storageKey = typedExportKey(includeSecrets, exportStorageKeyInput?.value || '',
+      exportStorageKeyConfirmInput?.value || '');
+    return { includeSecrets, storageKey };
+  };
+
+  // A download with the warnings about its secrets (masked instead of sealed, the public default key) shown where
+  // the export says how it went, and in the log.
+  const reportExport = (filename, warnings, what) => {
+    if (warnings?.length) {
+      showMessage(document.getElementById('export-message'), `Exported ${filename}, but:`, 'warning', warnings);
+      warnings.forEach((warning) => logActivity('Export', warning, 'warning'));
+    } else {
+      ui.setExportMessage(`Exported ${filename}`, 'success');
+    }
+    logActivity('Export', `${what} completed: ${filename}`);
+  };
+
+  // Enter in a storage key field would submit its form (an export, or the entity run of the import card).
+  [exportStorageKeyInput, exportStorageKeyConfirmInput, importStorageKeyInput].forEach(
+    (input) => input?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') event.preventDefault();
+    }));
+
+  function wireExportStorageKey() {
+    if (!includeSecretsCheckbox || !exportStorageKeyInput) return;
+    const labels = ['export-storage-key-label', 'export-storage-key-confirm-label', 'export-storage-key-hint']
+      .map((id) => document.getElementById(id));
+    const toggle = () => {
+      const shown = includeSecretsCheckbox.checked;
+      labels.forEach((element) => { if (element) element.hidden = !shown; });
+      if (!shown) {
+        exportStorageKeyInput.value = '';
+        if (exportStorageKeyConfirmInput) exportStorageKeyConfirmInput.value = '';
+      }
+    };
+    includeSecretsCheckbox.addEventListener('change', toggle);
+    toggle();
+  }
+
   function wireExportEvents() {
+    wireExportStorageKey();
     if (exportForm && exportPipelineSelect) {
       exportForm.addEventListener('submit', async (event) => {
         event.preventDefault();
@@ -1850,11 +1937,9 @@ function bindEvents() {
         ui.setExportMessage('Exporting metadata…');
          logActivity('Export', `Exporting metadata for pipeline ${pipelineId}…`);
         try {
-          const includeSecrets = includeSecretsCheckbox?.checked || false;
-          const { blob, filename } = await api.exportPipeline(pipelineId, includeSecrets);
+          const { blob, filename, warnings } = await api.exportPipeline(pipelineId, exportOptions());
           downloadBlob(blob, filename);
-          ui.setExportMessage(`Exported ${filename}`, 'success');
-          logActivity('Export', `Metadata export completed: ${filename}`);
+          reportExport(filename, warnings, 'Metadata export');
         } catch (err) {
           ui.setExportMessage(err.message, 'error');
           logActivity('Export', `Metadata export failed: ${err.message}`);
@@ -1873,11 +1958,9 @@ function bindEvents() {
         ui.setExportMessage('Exporting full backup…');
         logActivity('Export', `Exporting full backup for pipeline ${pipelineId}…`);
         try {
-          const includeSecrets = includeSecretsCheckbox?.checked || false;
-          const { blob, filename } = await api.exportPipelineFull(pipelineId, includeSecrets);
+          const { blob, filename, warnings } = await api.exportPipelineFull(pipelineId, exportOptions());
           downloadBlob(blob, filename);
-          ui.setExportMessage(`Exported ${filename}`, 'success');
-          logActivity('Export', `Full backup completed: ${filename}`);
+          reportExport(filename, warnings, 'Full backup');
         } catch (err) {
           ui.setExportMessage(err.message, 'error');
           logActivity('Export', `Full backup failed: ${err.message}`);
@@ -1892,12 +1975,10 @@ function bindEvents() {
         ui.setExportMessage('Exporting all pipelines…');
         logActivity('Export', 'Exporting all pipelines…');
         try {
-          const includeSecrets = includeSecretsCheckbox?.checked || false;
-          const { blob, filename } = await api.exportAllPipelines(includeSecrets);
+          const { blob, filename, warnings } = await api.exportAllPipelines(exportOptions());
           console.log('Export All API call successful, filename:', filename);
           downloadBlob(blob, filename);
-          ui.setExportMessage(`Exported ${filename}`, 'success');
-          logActivity('Export', `All pipelines export completed: ${filename}`);
+          reportExport(filename, warnings, 'All pipelines export');
         } catch (err) {
           console.error('Export All failed:', err);
           ui.setExportMessage(err.message, 'error');
@@ -1960,7 +2041,7 @@ function bindEvents() {
         ui.setConfigMessage('Importing full backup…');
         logActivity('Config', `Importing full backup ${file.name}…`);
         try {
-          const result = await api.importAll(file, true, getCustomImportPasswords());
+          const result = await api.importAll(file, true, getCustomImportPasswords(), importStorageKeyInput?.value);
 
           // Display logs if present
           if (result.logs && Array.isArray(result.logs)) {
@@ -1968,15 +2049,16 @@ function bindEvents() {
           }
 
           // Warnings do not fail the restore: they are what is left to do, such as signing in to a connection
-          if (result.warnings && Array.isArray(result.warnings)) {
-            result.warnings.forEach(warning => logActivity('Config', warning));
-          }
+          // or entering a sealed secret that was not opened
+          const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+          warnings.forEach(warning => logActivity('Config', warning, 'warning'));
 
           if (result.success === false) {
             ui.setConfigMessage(result.message || 'Import failed', 'error');
             logActivity('Config', `Full backup import failed: ${result.message}`);
           } else {
-            ui.setConfigMessage(result.message || 'Backup imported successfully', 'success');
+            showMessage(document.getElementById('config-message'), result.message || 'Backup imported successfully',
+              warnings.length ? 'warning' : 'success', warnings);
             logActivity('Config', result.message || 'Full backup import completed');
           }
         } catch (err) {
@@ -2039,6 +2121,7 @@ function bindEvents() {
       root: document.getElementById('custom-import-root'),
       setMessage: (text, kind) => ui.setConfigMessage(text, kind),
       log: logActivity,
+      storageKeyInput: importStorageKeyInput,
     });
 
   }
@@ -2055,7 +2138,7 @@ function bindEvents() {
         ui.setConfigMessage('Validating backup…');
         logActivity('Config', `Validating backup ${file.name}…`);
         try {
-          const result = await api.validateAll(file);
+          const result = await api.validateAll(file, importStorageKeyInput?.value);
           const ok = result.success !== false;
           const text = result.message || '';
           if (text) {

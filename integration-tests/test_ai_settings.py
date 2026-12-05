@@ -334,6 +334,9 @@ class FullBackupTests(unittest.TestCase):
         ]
         self.patches.append(mock.patch.object(corehub, "export_all_pipelines_yaml", return_value=self._empty_zip()))
         self.patches.append(mock.patch.object(corehub, "configure_core_hub"))
+        # no seal probe reaches a real Core Hub (the default URL is localhost:1717): an older one, which cannot seal
+        import corehub_seal  # pylint: disable=import-outside-toplevel
+        self.patches.append(mock.patch.object(corehub_seal, "seal_support", return_value=corehub_seal.UNSUPPORTED))
         for patch in self.patches:
             patch.start()
             self.addCleanup(patch.stop)

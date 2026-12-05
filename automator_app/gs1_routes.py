@@ -194,8 +194,10 @@ async def _convert(
         raise HTTPException(status_code=400, detail="The file is not a GS1 configuration (a JSON object)")
     counts = _root_counts(root_counts)
     try:
-        plan = await run_in_threadpool(
-            _plan, config, pipeline_id, repository, source_agent_id or None, target_agent_id or None, counts, check)
+        # in a worker thread, with the session pinned (AutomatorState.session_job): a login meanwhile changes nothing
+        with state.session_job():
+            plan = await run_in_threadpool(
+                _plan, config, pipeline_id, repository, source_agent_id or None, target_agent_id or None, counts, check)
     except gs1_import.Gs1ImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -210,10 +212,13 @@ async def _save(request: Gs1SaveRequest) -> Dict[str, Any]:
     if not request.confirmed:
         raise HTTPException(status_code=400, detail="Nothing saved: confirm the save first")
     plan = _kept(request.plan_id)
-    corehub.configure_core_hub(state.base_url, use_ssl=state.use_ssl, skip_verify=state.skip_verify)
     try:
-        saved = await run_in_threadpool(
-            gs1_import.save_drafts, state.token, plan["pipelineId"], plan, request.entities, request.confirmed)
+        # in a worker thread, with the session pinned (AutomatorState.session_job): the drafts and this session's
+        # token go to this session's Core Hub, whatever login comes meanwhile
+        with state.session_job():
+            corehub.configure_core_hub(state.base_url, use_ssl=state.use_ssl, skip_verify=state.skip_verify)
+            saved = await run_in_threadpool(
+                gs1_import.save_drafts, state.token, plan["pipelineId"], plan, request.entities, request.confirmed)
     except gs1_import.Gs1ImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

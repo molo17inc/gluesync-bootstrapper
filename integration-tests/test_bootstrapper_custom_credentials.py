@@ -7,8 +7,9 @@ which a Core Hub response never has, and dropped them (Databricks authMode, ware
 
 Covers:
 - the backup writes the custom host credentials under ``customHostCredentials`` (either source name)
-- custom secrets are masked when secrets are excluded, and only those
-- a ``<hidden>`` placeholder returned by Core Hub is written as the masked sentinel even with include_secrets
+- custom secrets are masked when secrets are excluded, and only those (Core Hub's rule: numbers and list items too)
+- a ``<hidden>`` placeholder returned by Core Hub is written as the masked sentinel even when secrets are sealed
+- with include_secrets they are sealed (enc:v1), never written in clear
 - the restore refuses a masked custom secret like a masked password, and never sends a placeholder to Core Hub
 - a backup without custom host credentials restores as before
 """
@@ -29,8 +30,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import import_secrets  # noqa: E402
+
 MASKED = "*******"
 HIDDEN = "<hidden>"
+STORAGE_KEY = "a-storage-key-of-its-own"
 
 # What Core Hub stores for a Databricks target: non-secret settings and a few secrets.
 DATABRICKS_CUSTOM = {
@@ -60,28 +64,44 @@ def _agent(custom_key="hostCredentialsCustomProperties", custom=None):
     return agent
 
 
-def _entry(agent, include_secrets):
+def _raw_entry(agent):
+    """The entry of an agent as the backup collects it, before its secrets are written."""
     import automator_app.corehub as corehub
 
     identity = corehub._backup_agent_identity(agent)
-    return corehub._backup_agent_entry(agent, identity, include_secrets)
+    return corehub._backup_agent_entry(agent, identity)
+
+
+def _entry(agent, writer=None):
+    """The entry of an agent as agents-config.yaml holds it: secrets masked, or written by ``writer``."""
+    import automator_app.corehub as corehub
+    from export_secrets import SecretWriter
+
+    return corehub._written_agent_entries([_raw_entry(agent)], writer or SecretWriter.masking())[0]
+
+
+def _local_sealer():
+    from export_secrets import SecretWriter
+    from utils.storage_key import StorageKey
+
+    return SecretWriter.sealing_locally(StorageKey(STORAGE_KEY, "test"))
 
 
 class BackupCustomCredentialsTests(unittest.TestCase):
     def test_core_hub_name_is_written_under_the_restore_name(self):
-        entry = _entry(_agent(custom=DATABRICKS_CUSTOM), include_secrets=True)
+        entry = _raw_entry(_agent(custom=DATABRICKS_CUSTOM))
         self.assertEqual(entry["customHostCredentials"], DATABRICKS_CUSTOM)
         self.assertNotIn("hostCredentialsCustomProperties", entry)
 
     def test_config_name_is_still_read(self):
         agent = _agent(custom_key="customHostCredentials", custom=DATABRICKS_CUSTOM)
-        self.assertEqual(_entry(agent, include_secrets=True)["customHostCredentials"], DATABRICKS_CUSTOM)
+        self.assertEqual(_raw_entry(agent)["customHostCredentials"], DATABRICKS_CUSTOM)
 
     def test_agent_without_custom_credentials_keeps_an_empty_map(self):
-        self.assertEqual(_entry(_agent(), include_secrets=False)["customHostCredentials"], {})
+        self.assertEqual(_entry(_agent())["customHostCredentials"], {})
 
     def test_secrets_are_masked_and_nothing_else_when_secrets_are_excluded(self):
-        custom = _entry(_agent(custom=DATABRICKS_CUSTOM), include_secrets=False)["customHostCredentials"]
+        custom = _entry(_agent(custom=DATABRICKS_CUSTOM))["customHostCredentials"]
         for key in SECRET_KEYS:
             self.assertEqual(custom[key], MASKED, key)
         for key in PLAIN_KEYS:
@@ -89,29 +109,33 @@ class BackupCustomCredentialsTests(unittest.TestCase):
 
     def test_every_secret_key_name_core_hub_obfuscates_is_masked(self):
         names = ["password", "logminerPassword", "clientSecret", "authToken", "private_key", "privateKey",
-                 "credentials", "apiKey", "api_key", "accessKey", "ACCESS_KEY", "passphrase"]
-        custom = _entry(_agent(custom={name: "v" for name in names}), include_secrets=False)["customHostCredentials"]
+                 "credentials", "apiKey", "api_key", "accessKey", "ACCESS_KEY", "passphrase", "accountKey",
+                 "connection_string"]
+        custom = _entry(_agent(custom={name: "v" for name in names}))["customHostCredentials"]
         self.assertEqual(custom, {name: MASKED for name in names})
 
-    def test_nested_secrets_are_masked_and_empty_or_non_string_values_are_kept(self):
-        custom = {"oauth": {"clientSecret": "s", "scope": "all"}, "apiKey": "", "tokenTtl": 30, "secretList": ["a"]}
-        masked = _entry(_agent(custom=custom), include_secrets=False)["customHostCredentials"]
-        self.assertEqual(masked, {"oauth": {"clientSecret": MASKED, "scope": "all"}, "apiKey": "", "tokenTtl": 30,
-                                  "secretList": ["a"]})
+    def test_nested_secrets_numbers_and_list_items_are_masked_and_empty_values_and_flags_are_kept(self):
+        # Core Hub's rule (AgentsConfigYaml): a number or a list item under a secret key is a secret too.
+        custom = {"oauth": {"clientSecret": "s", "scope": "all"}, "apiKey": "", "tokenTtl": 30, "secretList": ["a"],
+                  "usePasswordFile": True}
+        masked = _entry(_agent(custom=custom))["customHostCredentials"]
+        self.assertEqual(masked, {"oauth": {"clientSecret": MASKED, "scope": "all"}, "apiKey": "", "tokenTtl": MASKED,
+                                  "secretList": [MASKED], "usePasswordFile": True})
 
     def test_source_credentials_are_not_modified(self):
         custom = dict(DATABRICKS_CUSTOM)
-        _entry(_agent(custom=custom), include_secrets=False)
+        _entry(_agent(custom=custom))
         self.assertEqual(custom, DATABRICKS_CUSTOM)
 
     def test_hidden_placeholder_of_core_hub_is_written_as_the_masked_sentinel(self):
         custom = {"authMode": "U2M", "u2mClientSecret": HIDDEN}
-        for include_secrets in (True, False):
-            masked = _entry(_agent(custom=custom), include_secrets)["customHostCredentials"]
+        for writer in (None, _local_sealer()):
+            masked = _entry(_agent(custom=custom), writer)["customHostCredentials"]
             self.assertEqual(masked, {"authMode": "U2M", "u2mClientSecret": MASKED})
 
     def test_full_backup_zip_round_trips_custom_credentials(self):
         import automator_app.corehub as corehub
+        from utils.sealed_secrets import Opener, open_sealed
 
         for include_secrets in (True, False):
             with self.subTest(include_secrets=include_secrets):
@@ -120,13 +144,17 @@ class BackupCustomCredentialsTests(unittest.TestCase):
                 custom = agents[0]["customHostCredentials"]
                 for key in PLAIN_KEYS:
                     self.assertEqual(custom[key], DATABRICKS_CUSTOM[key])
-                for key in SECRET_KEYS:
-                    self.assertEqual(custom[key], DATABRICKS_CUSTOM[key] if include_secrets else MASKED)
-                if not include_secrets:
-                    text = self._agents_config_text(zip_bytes)
-                    for secret in ("idp-secret", "u2m-secret", "ol-secret"):
-                        self.assertNotIn(secret, text)
-        self.assertTrue(corehub.has_masked_custom_secret(custom))
+                text = self._agents_config_text(zip_bytes)
+                for secret in ("idp-secret", "u2m-secret", "ol-secret"):
+                    self.assertNotIn(secret, text)
+                if include_secrets:
+                    # Sealed with the storage key given for the export: they open back where they were written
+                    self.assertEqual([], open_sealed(custom, "customHostCredentials", Opener(STORAGE_KEY)))
+                    self.assertEqual(custom, DATABRICKS_CUSTOM)
+                else:
+                    for key in SECRET_KEYS:
+                        self.assertEqual(custom[key], MASKED)
+        self.assertTrue(import_secrets.not_exported_fields({"customHostCredentials": custom}))
 
     @staticmethod
     def _full_backup(agents, include_secrets):
@@ -143,7 +171,7 @@ class BackupCustomCredentialsTests(unittest.TestCase):
              mock.patch.object(corehub, "fetch_core_hub", return_value={"pipelineId": "pipe", "name": "P"}):
             return corehub.export_pipeline_full_backup(
                 token="tok", base_url="http://test", pipeline_id="pipe",
-                use_ssl=False, skip_verify=False, include_secrets=include_secrets,
+                use_ssl=False, skip_verify=False, include_secrets=include_secrets, storage_key=STORAGE_KEY,
             )
 
     @staticmethod
@@ -160,12 +188,15 @@ class MaskedCustomSecretHelpersTests(unittest.TestCase):
     def test_detection_covers_both_placeholders_at_any_depth(self):
         import automator_app.corehub as corehub
 
-        self.assertTrue(corehub.has_masked_custom_secret({"u2mClientSecret": MASKED}))
-        self.assertTrue(corehub.has_masked_custom_secret({"u2mClientSecret": HIDDEN}))
-        self.assertTrue(corehub.has_masked_custom_secret({"oauth": {"clientSecret": HIDDEN}}))
-        self.assertFalse(corehub.has_masked_custom_secret(DATABRICKS_CUSTOM))
-        self.assertFalse(corehub.has_masked_custom_secret({}))
-        self.assertFalse(corehub.has_masked_custom_secret(None))
+        def masked(custom):
+            return import_secrets.not_exported_fields({"customHostCredentials": custom})
+
+        self.assertEqual(["customHostCredentials.u2mClientSecret"], masked({"u2mClientSecret": MASKED}))
+        self.assertEqual(["customHostCredentials.u2mClientSecret"], masked({"u2mClientSecret": HIDDEN}))
+        self.assertEqual(["customHostCredentials.oauth.clientSecret"], masked({"oauth": {"clientSecret": HIDDEN}}))
+        self.assertEqual([], masked(DATABRICKS_CUSTOM))
+        self.assertEqual([], masked({}))
+        self.assertEqual([], masked(None))
 
     def test_dropping_removes_the_placeholders_and_keeps_the_rest(self):
         import automator_app.corehub as corehub

@@ -61,8 +61,13 @@ import create_user_defined_functions
 import function_collection
 import import_options
 import ai_settings
+import export_secrets
+import import_plan
+import import_secrets
 import transactions_audit
 from courier_export import export_courier_block
+from courier_support import status_of
+from export_secrets import SecretWriter, secret_writer_for_export
 from courier_inbound_support import provision_courier_agent
 from export_template_from_corehub import (
     fetch_pipeline_entities,
@@ -75,7 +80,6 @@ from export_template_from_corehub import (
     build_export_header,
     enrich_null_column_types_from_discovery,
 )
-import time
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -89,13 +93,6 @@ _USERS_PATH = "/users"
 # Placeholder written instead of a secret when secrets are not exported.
 _MASKED_SECRET = "*******"
 
-# Placeholder Core Hub returns instead of a secret it does not reveal (AgentExtensions.kt).
-_COREHUB_HIDDEN_SECRET = "<hidden>"
-
-# Custom host credentials whose name carries a secret; the same pattern Core Hub obfuscates on the way out
-# (AgentExtensions.kt SECRET_KEY_REGEX), the untyped map has nothing but the key name to match on.
-_SECRET_KEY_PATTERN = re.compile(r"pass(word)?|secret|token|private_?key|credential|api_?key|access_?key", re.IGNORECASE)
-
 _UDF_ENTITIES_FETCH_FAILED_LOG = "Failed to fetch entities for UDF export in pipeline %s: %s"
 
 # Files of the full CoreHub backup ZIP, one per configuration domain.
@@ -103,7 +100,7 @@ _GLOBAL_CONFIGS_BACKUP_FILE = "global-configs.yaml"
 # Global config sections removed from Core Hub; old backups may still contain them.
 _REMOVED_GLOBAL_CONFIG_KEYS = frozenset({"telemetry"})
 _SMTP_BACKUP_FILE = "smtp.yaml"
-_WEBHOOKS_BACKUP_FILE = "webhooks.yaml"
+_WEBHOOKS_BACKUP_FILE = export_secrets.WEBHOOKS_FILE_NAME
 _THRESHOLDS_BACKUP_FILE = "thresholds.yaml"
 _SCHEDULES_BACKUP_FILE = "schedules.yaml"
 _USERS_BACKUP_FILE = "users.yaml"
@@ -1416,6 +1413,7 @@ def fetch_global_notification_config(
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
     include_secrets: bool = False,
+    secrets: Optional[SecretWriter] = None,
 ) -> Optional[dict]:
     """Fetch global notification settings (SMTP) from CoreHub.
 
@@ -1424,8 +1422,9 @@ def fetch_global_notification_config(
     When include_secrets is True, CoreHub returns the real password ONLY if the
     authenticated user is a SUPER_ADMIN (see GlobalConfigurations.kt smtp GET:
     revealSecret = include_secrets && isSuperAdmin). Otherwise CoreHub returns
-    the password as "<hidden>". When include_secrets is False the password is
-    masked locally to "*******" for consistency with agent credentials exports.
+    the password as "<hidden>". The password is written by ``secrets``, the writer
+    of the export (one for this call when None): sealed (field ``smtp.password``)
+    or masked to "*******", never in clear; "<hidden>" is always masked.
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -1442,10 +1441,13 @@ def fetch_global_notification_config(
     if not isinstance(smtp, dict):
         return None
 
-    cfg = dict(smtp)
-    if not include_secrets and "password" in cfg and cfg["password"]:
-        cfg["password"] = _MASKED_SECRET
-    return cfg
+    return _written_smtp_settings(smtp, secrets or secret_writer_for_export(token, include_secrets, fetch=fetch_core_hub))
+
+
+def _written_smtp_settings(smtp: Dict[str, Any], secrets: SecretWriter) -> Dict[str, Any]:
+    """A copy of the SMTP settings with the password written by ``secrets`` (one seal call for it)."""
+    batch = secrets.batch()
+    return batch.resolve(export_secrets.write_smtp_password(smtp, batch))
 
 
 
@@ -1699,6 +1701,8 @@ def export_pipeline_entities_package(
     skip_verify: Optional[bool],
     include_secrets: bool = False,
     chronos_token: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> Tuple[bytes, str, str]:
     """Export entities YAML and, when referenced, UDF sources (GSSD-1355) and the function collection.
 
@@ -1710,6 +1714,8 @@ def export_pipeline_entities_package(
     them; otherwise return plain YAML for backward compatibility. A pipeline with a function collection
     (Gluesync 2.3) always gets the ZIP, with the collection sources under ``function-collection/``: the entities
     bind its functions, so they cannot be restored without it.
+
+    ``warnings`` (when given) gets what the export could not do with the secrets (see export_pipeline_yaml).
 
     Returns:
         (payload_bytes, media_type, download_filename)
@@ -1724,6 +1730,8 @@ def export_pipeline_entities_package(
         skip_verify=skip_verify,
         include_secrets=include_secrets,
         chronos_token=chronos_token,
+        storage_key=storage_key,
+        warnings=warnings,
     )
 
     # Discover UDFs from live entities (same source full backup uses).
@@ -1820,6 +1828,7 @@ def _add_global_notifications(
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
     include_secrets: bool,
+    secrets: SecretWriter,
 ) -> None:
     """Embed the global notification settings (SMTP) into ``yaml_data``; failures are only logged."""
     try:
@@ -1829,6 +1838,7 @@ def _add_global_notifications(
             use_ssl=use_ssl,
             skip_verify=skip_verify,
             include_secrets=include_secrets,
+            secrets=secrets,
         )
         if notification_cfg and yaml_data:
             yaml_data["globalNotifications"] = notification_cfg
@@ -1855,6 +1865,8 @@ def export_pipeline_yaml(
     include_secrets: bool = False,
     include_global_config: bool = True,
     chronos_token: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> str:
     """Export a single pipeline configuration to YAML text for download.
 
@@ -1868,6 +1880,9 @@ def export_pipeline_yaml(
         include_global_config: If True, embed global notification settings (SMTP) in this YAML.
                         Set to False when the global config is written to a separate file
                         (e.g. inside a ZIP backup) to avoid duplication.
+        storage_key: A storage key given for this export, which seals the SMTP password here instead of CoreHub
+                        (see export_secrets); the YAML says, in comments, when it is masked instead.
+        warnings: When given, gets the same warnings as those comments (for the caller to show them).
     """
 
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
@@ -1951,7 +1966,9 @@ def export_pipeline_yaml(
     # Add global notification settings (SMTP) to the YAML export.
     # Skipped when the caller writes global config to a separate file
     # (e.g. inside a ZIP backup) to avoid duplication.
+    secrets_warnings: List[str] = []
     if include_global_config:
+        secrets = secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
         _add_global_notifications(
             yaml_data,
             token=token,
@@ -1960,7 +1977,10 @@ def export_pipeline_yaml(
             use_ssl=use_ssl,
             skip_verify=skip_verify,
             include_secrets=include_secrets,
+            secrets=secrets,
         )
+        secrets_warnings = secrets.warnings
+    _pass_on_warnings(warnings, secrets_warnings)
 
     buffer = io.StringIO()
     yaml.safe_dump(
@@ -1972,7 +1992,7 @@ def export_pipeline_yaml(
 
     # Prepend provenance header so recipients can identify the source instance
     header = build_export_header(token, pipeline_id, base_url=base_url)
-    return header + buffer.getvalue()
+    return header + export_secrets.warnings_comment(secrets_warnings) + buffer.getvalue()
 
 
 @dataclass
@@ -1986,6 +2006,9 @@ class _PipelinesBackup:
     include_secrets: bool
     chronos_token: Optional[str]
     skip_schedules: bool = False
+    # How this export writes its secrets (built once per export): masked unless told otherwise, never in clear.
+    secrets: SecretWriter = field(default_factory=SecretWriter.masking)
+    # The agents as CoreHub reports them, secrets in clear: written only through ``secrets``.
     agents: List[Dict[str, Any]] = field(default_factory=list)
     seen_agents: set = field(default_factory=set)
     pipelines_meta: List[Dict[str, Any]] = field(default_factory=list)
@@ -2052,46 +2075,23 @@ def _backup_agent_key(agent_type: Any, agent_tag: Any, host_credentials: Any, ra
 
 
 def _is_masked_secret(value: Any) -> bool:
-    """True for the placeholder of a secret that was not exported: ours or the one Core Hub returns."""
-    return isinstance(value, str) and value in (_MASKED_SECRET, _COREHUB_HIDDEN_SECRET)
+    """True for the placeholder of a secret that was not exported: exactly ours (``*******``) or Core Hub's."""
+    return import_secrets.is_not_exported(value)
 
 
-def _mask_custom_credentials(custom: Dict[str, Any], include_secrets: bool) -> Dict[str, Any]:
-    """Copy of the custom host credentials of an agent, safe to write to a backup.
-
-    A ``<hidden>`` placeholder (Core Hub does not reveal secrets to everyone, even with include_secrets) is always
-    written as the masked sentinel the restore detects. Unless ``include_secrets``, every non-empty string whose key
-    looks like a secret is masked too; nested maps are walked as Core Hub does.
-    """
-    masked: Dict[str, Any] = {}
-    for key, value in custom.items():
-        if isinstance(value, dict):
-            masked[key] = _mask_custom_credentials(value, include_secrets)
-        elif value == _COREHUB_HIDDEN_SECRET or (
-            not include_secrets and isinstance(value, str) and value and _SECRET_KEY_PATTERN.search(str(key))
-        ):
-            masked[key] = _MASKED_SECRET
-        else:
-            masked[key] = value
-    return masked
-
-
-def has_masked_custom_secret(custom: Any) -> bool:
-    """True when custom host credentials hold a masked secret (``*******`` or ``<hidden>``) at any depth."""
-    if isinstance(custom, dict):
-        return any(has_masked_custom_secret(value) for value in custom.values())
-    return _is_masked_secret(custom)
+def _without_masked(value: Any) -> Any:
+    if isinstance(value, dict):
+        return drop_masked_custom_secrets(value)
+    if isinstance(value, list):
+        return [_without_masked(item) for item in value if not _is_masked_secret(item)]
+    return value
 
 
 def drop_masked_custom_secrets(custom: Any) -> Dict[str, Any]:
     """Custom host credentials without their masked secrets, which are never a real value to send to Core Hub."""
     if not isinstance(custom, dict):
         return {}
-    return {
-        key: drop_masked_custom_secrets(value) if isinstance(value, dict) else value
-        for key, value in custom.items()
-        if not _is_masked_secret(value)
-    }
+    return {key: _without_masked(value) for key, value in custom.items() if not _is_masked_secret(value)}
 
 
 def _agent_custom_credentials(agent: Dict[str, Any]) -> Dict[str, Any]:
@@ -2100,19 +2100,16 @@ def _agent_custom_credentials(agent: Dict[str, Any]) -> Dict[str, Any]:
     return custom if isinstance(custom, dict) else {}
 
 
-def _backup_agent_entry(agent: Dict[str, Any], identity: Tuple[Any, Any, Any, Any], include_secrets: bool) -> Dict[str, Any]:
-    """agents-config.yaml entry of an agent; its password and custom secrets are masked unless ``include_secrets``."""
+def _backup_agent_entry(agent: Dict[str, Any], identity: Tuple[Any, Any, Any, Any]) -> Dict[str, Any]:
+    """agents-config.yaml entry of an agent, its secrets as CoreHub reports them: see _written_agent_entries."""
     agent_type, agent_tag, host_credentials, raw_agent_id = identity
-    export_host_credentials = dict(host_credentials)
-    if not include_secrets and "password" in export_host_credentials and export_host_credentials["password"]:
-        export_host_credentials["password"] = _MASKED_SECRET
 
     agent_payload: Dict[str, Any] = {
         "agentType": agent_type,
         "agentTag": agent_tag,
-        "hostCredentials": export_host_credentials,
+        "hostCredentials": dict(host_credentials),
         # Keep the same naming as config.json/example-config.json
-        "customHostCredentials": _mask_custom_credentials(_agent_custom_credentials(agent), include_secrets),
+        "customHostCredentials": dict(_agent_custom_credentials(agent)),
         "specificConfiguration": agent.get("specificConfiguration") or {},
     }
     if raw_agent_id is not None:
@@ -2155,7 +2152,7 @@ def _collect_backup_agents(backup: _PipelinesBackup, pipeline_agents: List[Any],
         if key in backup.seen_agents:
             continue
         backup.seen_agents.add(key)
-        entry = _backup_agent_entry(agent, identity, backup.include_secrets)
+        entry = _backup_agent_entry(agent, identity)
         courier = _backup_courier_block(backup, pipeline_id, agent) if pipeline_id else None
         if courier:
             entry["courier"] = courier
@@ -2189,11 +2186,19 @@ def _annotate_masked_passwords(yaml_text: str) -> str:
     return "\n".join(yaml_text_lines) + "\n"
 
 
+def _written_agent_entries(entries: List[Dict[str, Any]], secrets: SecretWriter) -> List[Dict[str, Any]]:
+    """The agent entries of agents-config.yaml with every secret written by ``secrets``: masked or sealed with its
+    field path relative to the entry (``hostCredentials.password``, ``customHostCredentials.a.b``,
+    ``courier.endpoint.headers.0.valueTemplate``). One batch for the whole file: one seal call to CoreHub."""
+    batch = secrets.batch()
+    return batch.resolve([export_secrets.write_agent_entry(entry, batch) for entry in entries])
+
+
 def _write_backup_agents_config(zip_file: zipfile.ZipFile, backup: _PipelinesBackup, root_prefix: str = "") -> None:
     """Write the collected agents and the pipelines referencing them to agents-config.yaml, if any agent was found."""
     if not backup.agents:
         return
-    agents_payload: Dict[str, Any] = {"agents": backup.agents}
+    agents_payload: Dict[str, Any] = {"agents": _written_agent_entries(backup.agents, backup.secrets)}
     if backup.pipelines_meta:
         agents_payload["pipelines"] = backup.pipelines_meta
 
@@ -2215,6 +2220,7 @@ def _write_backup_global_notifications(zip_file: zipfile.ZipFile, backup: _Pipel
         use_ssl=backup.use_ssl,
         skip_verify=backup.skip_verify,
         include_secrets=backup.include_secrets,
+        secrets=backup.secrets,
     )
     if not notification_cfg:
         return False
@@ -2227,6 +2233,21 @@ def _write_backup_global_notifications(zip_file: zipfile.ZipFile, backup: _Pipel
     )
     zip_file.writestr(f"{root_prefix}global-config.yaml", buffer.getvalue())
     return True
+
+
+def _pass_on_warnings(warnings: Optional[List[str]], found: List[str]) -> None:
+    """Add what an export could not do with its secrets to the caller's ``warnings`` (when it asked), each once."""
+    if warnings is not None:
+        warnings.extend(message for message in found if message not in warnings)
+
+
+def _write_secrets_warnings(zip_file: zipfile.ZipFile, secrets: SecretWriter, root_prefix: str = "") -> None:
+    """List in the ZIP what the export could not do with its secrets (masked instead of sealed, default key)."""
+    if secrets.warnings:
+        zip_file.writestr(
+            f"{root_prefix}{export_secrets.WARNINGS_FILE_NAME}",
+            export_secrets.warnings_note(secrets.warnings).encode("utf-8"),
+        )
 
 
 def _full_backup_pipeline_name(token: str, pipeline_id: str) -> str:
@@ -2269,8 +2290,15 @@ def export_pipeline_full_backup(
     skip_verify: Optional[bool],
     include_secrets: bool = False,
     chronos_token: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> bytes:
-    """Export a full backup (YAML + agents-config + UDFs + function collection) for a single pipeline."""
+    """Export a full backup (YAML + agents-config + UDFs + function collection) for a single pipeline.
+
+    Its secrets are masked, or with ``include_secrets`` sealed (see export_secrets; ``storage_key`` is a key given for
+    this export, which seals them here instead of CoreHub); the ZIP lists in secrets-warnings.txt what could not be
+    sealed, and so does ``warnings`` (when given).
+    """
 
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -2282,6 +2310,7 @@ def export_pipeline_full_backup(
         skip_verify=skip_verify,
         include_secrets=include_secrets,
         chronos_token=chronos_token,
+        secrets=secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub),
     )
 
     zip_buffer = io.BytesIO()
@@ -2341,7 +2370,9 @@ def export_pipeline_full_backup(
             udfs_to_export=udfs_to_export,
             root_prefix=root_prefix,
         )
+        _write_secrets_warnings(zip_file, backup.secrets, root_prefix)
 
+    _pass_on_warnings(warnings, backup.secrets.warnings)
     zip_buffer.seek(0)
     return zip_buffer.read()
 
@@ -2479,13 +2510,20 @@ def export_all_pipelines_yaml(
     skip_schedules: bool = False,
     include_secrets: bool = False,
     chronos_token: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    secrets: Optional[SecretWriter] = None,
+    warnings: Optional[List[str]] = None,
 ) -> bytes:
     """Export all pipelines to a ZIP file containing individual YAML files (and UDF and function collection sources).
 
     Args:
         skip_schedules: If True, do not embed schedules in pipeline YAMLs.
                         Useful when schedules are backed up separately (e.g. full CoreHub backup).
-        include_secrets: If True, preserve encrypted secrets in agent credentials backup.
+        include_secrets: If True, export the secrets sealed (see export_secrets), else masked.
+        storage_key: A storage key given for this export, which seals the secrets here instead of CoreHub.
+        secrets: The writer of an enclosing export (the full CoreHub backup), which then lists the warnings itself;
+                        when None this export has its own and lists them in secrets-warnings.txt.
+        warnings: When given, gets what the export could not do with the secrets (masked, default key).
     """
 
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
@@ -2507,6 +2545,7 @@ def export_all_pipelines_yaml(
         include_secrets=include_secrets,
         chronos_token=chronos_token,
         skip_schedules=skip_schedules,
+        secrets=secrets or secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub),
     )
 
     # Create ZIP file in memory
@@ -2558,7 +2597,10 @@ def export_all_pipelines_yaml(
         _write_all_pipelines_udf_sources(zip_file, token, udfs_to_export)
         _write_function_collection_errors_note(zip_file, backup.function_collection_errors)
         _write_skipped_maintenance_note(zip_file, skipped_maintenance, len(backup.pipelines_meta))
+        if secrets is None:
+            _write_secrets_warnings(zip_file, backup.secrets)
 
+    _pass_on_warnings(warnings, backup.secrets.warnings)
     zip_buffer.seek(0)
     return zip_buffer.read()
 
@@ -2603,14 +2645,28 @@ def export_smtp_settings(
     base_url: str,
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
+    include_secrets: bool = False,
+    secrets: Optional[SecretWriter] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Export SMTP configuration from CoreHub."""
+    """Export SMTP configuration from CoreHub.
+
+    The password is masked, or with ``include_secrets`` sealed (field ``smtp.password``) by ``secrets``, the writer of
+    the export (one for this call when None, with ``storage_key``, a key given for this export, which seals it here
+    instead of CoreHub). Never in clear.
+    ``warnings`` (when given) gets what could not be done with it (masked instead of sealed, default key).
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     try:
-        response = fetch_core_hub(_SMTP_CONFIG_PATH, token=token, params={"include_secrets": "true"})
+        params = {"include_secrets": "true"} if include_secrets else None
+        response = fetch_core_hub(_SMTP_CONFIG_PATH, token=token, params=params)
         if isinstance(response, dict):
-            return {"smtp": response}
+            writer = secrets or secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
+            written = _written_smtp_settings(response, writer)
+            _pass_on_warnings(warnings, writer.warnings)
+            return {"smtp": written}
         return {"smtp": {"value": response}}
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to fetch SMTP settings: %s", exc)
@@ -2623,8 +2679,19 @@ def export_webhooks_config(
     base_url: str,
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
+    warnings: Optional[List[str]] = None,
+    in_backup: bool = False,
 ) -> Dict[str, Any]:
-    """Export webhooks configuration from CoreHub."""
+    """Export webhooks configuration from CoreHub.
+
+    The signing secret, the custom header values and the URL of each webhook are exported as CoreHub gives them, in
+    clear, with or without "Include secrets": CoreHub's webhook PUT neither opens a sealed value nor keeps the stored
+    secret of one sent back masked, so a sealed or masked one would break the restore (see export_secrets). So are
+    the delivery logs and dead letters, whose error messages can quote the URL of a webhook (as CoreHub's HTTP
+    client reported a delivery that failed), an old one included. ``warnings`` (when given) gets the warning that
+    says how many secrets they hold, when they hold one, worded for webhooks.yaml of a backup (``in_backup``) or for
+    the answer of GET /api/export/webhooks.
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     endpoints = {
@@ -2647,6 +2714,9 @@ def export_webhooks_config(
             logger.warning("Failed to fetch webhooks config %s: %s", key, exc)
             configs[key] = {"error": str(exc)}
 
+    in_clear = export_secrets.webhooks_file_secrets_in_clear(configs)
+    if in_clear:
+        _pass_on_warnings(warnings, [export_secrets.webhooks_in_clear_warning(in_clear, in_backup=in_backup)])
     return configs
 
 
@@ -2752,17 +2822,31 @@ def export_oidc_config(
     base_url: str,
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
+    include_secrets: bool = False,
+    secrets: Optional[SecretWriter] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Export OIDC configuration from CoreHub."""
+    """Export OIDC configuration from CoreHub.
+
+    The client secret is asked for only with ``include_secrets`` (CoreHub shows it to a SUPER_ADMIN only) and is
+    written by ``secrets``, the writer of the export (one for this call when None, with ``storage_key``, a key given
+    for this export, which seals it here instead of CoreHub): sealed (field ``oidc.clientSecret``) or blank, which
+    CoreHub reads as "keep the one you have" while its OIDC is enabled. Never in clear. ``warnings`` (when given) gets what could not be done
+    with it (blank instead of sealed, default key).
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     configs: Dict[str, Any] = {}
 
-    # OIDC configuration - include secrets for backup/restore
     try:
-        response = fetch_core_hub("/oidc/configuration", token=token, params={"include_secrets": "true"})
+        params = {"include_secrets": "true"} if include_secrets else None
+        response = fetch_core_hub("/oidc/configuration", token=token, params=params)
         if isinstance(response, dict):
-            configs["oidc_configuration"] = response
+            writer = secrets or secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
+            batch = writer.batch()
+            configs["oidc_configuration"] = batch.resolve(export_secrets.write_oidc_client_secret(response, batch))
+            _pass_on_warnings(warnings, writer.warnings)
         else:
             configs["oidc_configuration"] = {"value": response}
     except Exception as exc:  # pylint: disable=broad-except
@@ -2798,6 +2882,8 @@ def export_full_corehub_backup(
     chronos_token: Optional[str] = None,
     ai_settings_passphrase: Optional[str] = None,
     ai_settings_current_password: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    warnings: Optional[List[str]] = None,
 ) -> bytes:
     """Export a complete CoreHub backup including pipelines, global configs, SMTP, webhooks, thresholds, and schedules.
 
@@ -2814,8 +2900,17 @@ def export_full_corehub_backup(
       - ai-settings.json (Core Hub 2.3.0.1+; its secrets are included only with
         include_secrets and an ai_settings_passphrase, sealed with it, and need
         ai_settings_current_password, the signed-in user's password)
+
+    The SMTP password, the OIDC client secret and the secrets of agents-config.yaml are masked, or with
+    include_secrets sealed by one writer for the whole backup (see export_secrets; ``storage_key`` is a key given for
+    this export, which seals them here instead of CoreHub); secrets-warnings.txt lists what could not be sealed, and
+    so does ``warnings`` (when given). The exception is webhooks.yaml: its webhook signing secrets, custom header
+    values and URLs with a user part or a query string (of the webhooks, or quoted by the error messages of their
+    delivery logs and dead letters) are in clear, with or without include_secrets, as CoreHub cannot restore them
+    sealed or masked yet; secrets-warnings.txt and ``warnings`` say so whenever it holds one.
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
+    secrets = secret_writer_for_export(token, include_secrets, storage_key, fetch=fetch_core_hub)
 
     zip_buffer = io.BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
@@ -2830,21 +2925,20 @@ def export_full_corehub_backup(
             zip_file.writestr(_GLOBAL_CONFIGS_BACKUP_FILE, _dump_to_yaml({"error": str(exc)}).encode("utf-8"))
 
         # SMTP settings
-        try:
-            smtp = export_smtp_settings(
-                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify
-            )
-            zip_file.writestr(_SMTP_BACKUP_FILE, _dump_to_yaml(smtp).encode("utf-8"))
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning("Failed to export SMTP settings: %s", exc)
-            zip_file.writestr(_SMTP_BACKUP_FILE, _dump_to_yaml({"error": str(exc)}).encode("utf-8"))
+        _write_section(zip_file, _SMTP_BACKUP_FILE, "SMTP settings", export_smtp_settings,
+                       token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify,
+                       include_secrets=include_secrets, secrets=secrets)
 
-        # Webhooks config
+        # Webhooks config: its secrets in clear (CoreHub cannot restore them otherwise), with a warning when it has one
         try:
+            webhook_warnings: List[str] = []
             webhooks = export_webhooks_config(
-                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify
+                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify, warnings=webhook_warnings,
+                in_backup=True,
             )
             zip_file.writestr(_WEBHOOKS_BACKUP_FILE, _dump_to_yaml(webhooks).encode("utf-8"))
+            for message in webhook_warnings:
+                secrets.warn(message)
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning("Failed to export webhooks config: %s", exc)
             zip_file.writestr(_WEBHOOKS_BACKUP_FILE, _dump_to_yaml({"error": str(exc)}).encode("utf-8"))
@@ -2894,7 +2988,8 @@ def export_full_corehub_backup(
         # OIDC config
         try:
             oidc = export_oidc_config(
-                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify
+                token=token, base_url=base_url, use_ssl=use_ssl, skip_verify=skip_verify,
+                include_secrets=include_secrets, secrets=secrets,
             )
             zip_file.writestr(_OIDC_BACKUP_FILE, _dump_to_yaml(oidc).encode("utf-8"))
         except Exception as exc:  # pylint: disable=broad-except
@@ -2928,6 +3023,7 @@ def export_full_corehub_backup(
                 skip_schedules=True,
                 include_secrets=include_secrets,
                 chronos_token=chronos_token,
+                secrets=secrets,
             )
             with io.BytesIO(pipelines_zip_bytes) as inner_buf, zipfile.ZipFile(inner_buf, "r") as inner_zip:
                 for name in inner_zip.namelist():
@@ -2936,6 +3032,9 @@ def export_full_corehub_backup(
             logger.warning("Failed to include pipelines in full backup: %s", exc)
             zip_file.writestr("pipelines/error.yaml", _dump_to_yaml({"error": str(exc)}).encode("utf-8"))
 
+        _write_secrets_warnings(zip_file, secrets)
+
+    _pass_on_warnings(warnings, secrets.warnings)
     zip_buffer.seek(0)
     return zip_buffer.read()
 
@@ -3063,8 +3162,16 @@ def import_smtp_settings(
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
     smtp_data: Dict[str, Any],
+    sealed: Optional[import_secrets.SealedImport] = None,
 ) -> Dict[str, Any]:
-    """Restore SMTP configuration from a previously exported dict."""
+    """Restore SMTP configuration from a previously exported dict (smtp.yaml of the full CoreHub backup).
+
+    The password is sent only when it is a real one: masked (``*******``, ``<hidden>``) or missing it is sent blank,
+    so CoreHub keeps the one it has for the same login, which a warning says otherwise (CoreHub refuses SMTP settings
+    without a password field; given empty, it is sent empty, without the warning); sealed it is opened with
+    the storage key given for this restore, or passed to a CoreHub that opens it, or else sent blank too (the result's
+    ``summary`` says so). ``sealed``: the sealed secrets of this restore (one when None).
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     smtp = smtp_data.get("smtp")
@@ -3074,12 +3181,111 @@ def import_smtp_settings(
         return {"status": "skipped", "reason": _REASON_EXPORTED_WITH_ERROR}
 
     payload = _unwrap_value_if_needed(smtp)
+    warning = None
+    check_login = not _smtp_password_given_empty(payload)
+    if isinstance(payload, dict):
+        payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        fetch_core_hub(_SMTP_CONFIG_PATH, method="PUT", token=token, body=payload)
-        return {"status": "restored"}
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token, check_login))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore SMTP settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
+    if warning:
+        logger.warning(warning)
+        return {"status": "restored", "summary": f"restored without the password: {warning}", "warning": warning}
+    return {"status": "restored"}
+
+
+def _sealed_import(token: Optional[str], storage_key: Optional[str] = None,
+                   registry: Any = None) -> import_secrets.SealedImport:
+    """How a restore with no import job of its own treats sealed secrets: opened with ``storage_key`` (one given for
+    this restore; never the key configured on the Automator), else left to CoreHub. ``registry``
+    (``import_plan.SECRETS``) hides the key and what opens from the logs until the caller discards it."""
+    return import_secrets.SealedImport(token, storage_key=storage_key, fetch=fetch_core_hub, registry=registry)
+
+
+def _put_smtp_settings(payload: Any, token: str) -> None:
+    """PUT the SMTP settings; CoreHub's refusal of a sealed password names it and what to do."""
+    fields = import_secrets.sealed_fields((payload, "smtp")) if isinstance(payload, dict) else []
+    put_sealed_config(_SMTP_CONFIG_PATH, token, payload, fields, "the SMTP settings")
+
+
+# What CoreHub binds the SMTP password it has stored to (SmtpConfigurationDto.logsInAs): settings sent without a
+# password keep it only when they log in as the stored ones do.
+_SMTP_LOGIN_FIELDS = ("smtpServer", "portNumber", "secureConnection", "username")
+_SMTP_PASSWORD_NOT_KEPT = ("The SMTP password was not kept: Core Hub keeps the one it has only for the server, port, "
+                           "connection security and user it was entered for, and the restored settings change them, "
+                           "so they are stored without a password, which has to be entered in Core Hub")
+_SMTP_NOTHING_STORED = ("The SMTP password was not kept: Core Hub has no SMTP settings, so no password to keep, and "
+                        "they are stored without one, which has to be entered in Core Hub")
+
+
+def _smtp_login(settings: Dict[str, Any]) -> tuple:
+    """The login of SMTP settings as CoreHub compares it: the server whatever its case, the port, the connection
+    security and the user."""
+    server = settings.get("smtpServer")
+    return (server.lower() if isinstance(server, str) else server,) + tuple(settings.get(f) for f in _SMTP_LOGIN_FIELDS[1:])
+
+
+def _smtp_password_not_kept(payload: Any, token: str) -> Optional[str]:
+    """Why CoreHub keeps no password for SMTP settings sent without one (blank): it has no SMTP settings (404), or the
+    ones it has are for another login. None when they log in as the stored ones do, or when CoreHub cannot be asked
+    (only a warning is at stake). Asked before the PUT, which replaces the stored settings. CoreHub answers its
+    placeholder for the stored password whether one is stored or not, so that it has one is not known here."""
+    if not isinstance(payload, dict) or payload.get("password") != import_secrets.SMTP_KEEP_STORED_PASSWORD:
+        return None
+    try:
+        stored = fetch_core_hub(_SMTP_CONFIG_PATH, token=token, expected_error_statuses={404})
+    except Exception as error:  # pylint: disable=broad-except  # only a warning is at stake
+        if status_of(error) == 404:
+            return _SMTP_NOTHING_STORED
+        logger.debug("The stored SMTP settings could not be read to compare their login: %s", error)
+        return None
+    if not isinstance(stored, dict) or _smtp_login(stored) == _smtp_login(payload):
+        return None
+    return _SMTP_PASSWORD_NOT_KEPT
+
+
+def _joined_warnings(*warnings: Optional[str]) -> Optional[str]:
+    """The warnings given, in order, as one text; None when there is none."""
+    return " ".join(warning for warning in warnings if warning) or None
+
+
+def _smtp_password_given_empty(settings: Any) -> bool:
+    """Whether the backup gives the SMTP password empty (a server that asks for none): nothing to keep then. Missing,
+    masked or sealed, it is left out, and CoreHub keeps the one it has only for the stored login."""
+    return isinstance(settings, dict) and settings.get("password") == ""
+
+
+def _put_smtp_restoring_the_rest(payload: Any, token: str, check_login: bool = True) -> Optional[str]:
+    """PUT the SMTP settings. When CoreHub refuses their sealed password (it does not open there), PUT them again
+    with the password blank, so the rest is restored and CoreHub keeps the password it has: the warning returned says
+    so. Sent without a password for another login than the stored one, CoreHub keeps none: the warning says that,
+    unless ``check_login`` is False (the backup gives the password empty: there is none to keep)."""
+    not_kept = _smtp_password_not_kept(payload, token) if check_login else None
+    try:
+        _put_smtp_settings(payload, token)
+        return f"{not_kept}." if not_kept else None
+    except import_secrets.SealedSecretRefused as refused:
+        blank = dict(payload, password=import_secrets.SMTP_KEEP_STORED_PASSWORD)
+        not_kept = _smtp_password_not_kept(blank, token)
+        _put_smtp_settings(blank, token)
+        if not_kept:
+            return f"{refused}. The other SMTP settings were restored without it. {not_kept}."
+        return f"{refused}. The other SMTP settings were restored without it: Core Hub keeps the one it has."
+
+
+def put_sealed_config(path: str, token: str, body: Any, fields: List[str], subject: str) -> Any:
+    """PUT a configuration that may carry the sealed secrets ``fields`` (field paths). CoreHub's refusal of one (400:
+    it does not open there; 403: the user is not a SUPER_ADMIN) is raised as ``SealedSecretRefused``, which names the
+    field and what to do; any other failure as it is."""
+    try:
+        return fetch_core_hub(path, method="PUT", token=token, body=body)
+    except Exception as error:  # pylint: disable=broad-except  # re-raised: only a sealed refusal is reworded
+        refused = import_secrets.refusal(error, fields, subject)
+        if refused is None:
+            raise
+        raise refused from error
 
 
 def import_global_notifications(
@@ -3089,13 +3295,20 @@ def import_global_notifications(
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
     notification_cfg: Dict[str, Any],
+    sealed: Optional[import_secrets.SealedImport] = None,
 ) -> Dict[str, Any]:
     """Restore global notification settings (SMTP) from a backup.
 
     Accepts either a dict already shaped like the SMTP config, or one wrapped
     under a ``globalNotifications`` key (as written to global-config.yaml).
-    A masked password ("*******" or "<hidden>") is dropped so the existing
-    CoreHub password is preserved instead of being overwritten with a sentinel.
+    A masked password ("*******" or "<hidden>") or none is sent blank, so that
+    CoreHub keeps the password it has stored instead of storing a sentinel
+    (CoreHub refuses SMTP settings without a password field); it keeps it only
+    for the same server, port, connection security and user, and the result's
+    ``warning`` says when it does not, or has none. A sealed one (``enc:v1:``,
+    field ``smtp.password``) is opened with the storage key given for the job,
+    or passed to a CoreHub that opens it, or else sent blank too: the
+    ``warning`` says so. ``sealed``: the sealed secrets of the import job.
     """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
@@ -3106,17 +3319,17 @@ def import_global_notifications(
     if not isinstance(payload, dict) or not payload:
         return {"status": "skipped", "reason": "no globalNotifications in backup"}
 
-    payload = dict(payload)
-    pwd = payload.get("password")
-    if pwd in (_MASKED_SECRET, "<hidden>", None, ""):
-        payload.pop("password", None)
-
+    check_login = not _smtp_password_given_empty(payload)
+    payload, warning = import_secrets.smtp_payload(payload, sealed or _sealed_import(token))
     try:
-        fetch_core_hub(_SMTP_CONFIG_PATH, method="PUT", token=token, body=payload)
-        return {"status": "restored"}
+        warning = _joined_warnings(warning, _put_smtp_restoring_the_rest(payload, token, check_login))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("Failed to restore global notification settings: %s", exc)
         return {"status": "failed", "error": str(exc)}
+    if warning:
+        logger.warning(warning)
+        return {"status": "restored", "warning": warning}
+    return {"status": "restored"}
 
 
 def import_webhooks_config(
@@ -3486,6 +3699,20 @@ def import_users(
     return result
 
 
+def _put_oidc_restoring_the_rest(payload: Dict[str, Any], token: str) -> Optional[str]:
+    """PUT the OIDC configuration. When CoreHub refuses its sealed client secret (it does not open there), PUT it again
+    with the secret blank, so the rest is restored and CoreHub keeps the client secret it has while its OIDC is
+    enabled: the warning returned says so."""
+    fields = [import_secrets.OIDC_CLIENT_SECRET_FIELD] if import_secrets.is_sealed(payload.get("clientSecret")) else []
+    try:
+        put_sealed_config("/oidc/configuration", token, payload, fields, "the OIDC configuration")
+        return None
+    except import_secrets.SealedSecretRefused as refused:
+        fetch_core_hub("/oidc/configuration", method="PUT", token=token, body=dict(payload, clientSecret=""))
+        return (f"{refused}. The other OIDC settings were restored without it: Core Hub keeps the client secret it "
+                "has while its OIDC is enabled (a disabled configuration loses it).")
+
+
 def import_oidc_config(
     *,
     token: str,
@@ -3493,8 +3720,14 @@ def import_oidc_config(
     use_ssl: Optional[bool],
     skip_verify: Optional[bool],
     oidc_data: Dict[str, Any],
+    sealed: Optional[import_secrets.SealedImport] = None,
 ) -> Dict[str, Any]:
-    """Restore OIDC configuration from a previously exported dict."""
+    """Restore OIDC configuration from a previously exported dict.
+
+    Its client secret is sent only when it is a real one: left out by the export it is sent blank, so CoreHub keeps
+    the one it has; sealed it is opened with the storage key, or sent sealed to a CoreHub that opens it, or else sent
+    blank too, and the result's ``warning`` says so. ``sealed``: the sealed secrets of this restore (one when None).
+    """
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     endpoints = {
@@ -3513,12 +3746,21 @@ def import_oidc_config(
             continue
 
         payload = _unwrap_value_if_needed(data)
+        warning = None
+        if key == "oidc_configuration" and isinstance(payload, dict):
+            payload, warning = import_secrets.oidc_payload(payload, sealed or _sealed_import(token))
         try:
-            fetch_core_hub(path, method="PUT", token=token, body=payload)
+            if key == "oidc_configuration" and isinstance(payload, dict):
+                warning = _put_oidc_restoring_the_rest(payload, token) or warning
+            else:
+                fetch_core_hub(path, method="PUT", token=token, body=payload)
             results[key] = {"status": "restored"}
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning("Failed to restore OIDC config %s: %s", key, exc)
             results[key] = {"status": "failed", "error": str(exc)}
+        if warning:
+            logger.warning(warning)
+            results["warning"] = warning
 
     return results
 
@@ -3983,23 +4225,33 @@ def import_full_corehub_backup(
     zip_bytes: bytes,
     chronos_token: Optional[str] = None,
     ai_settings_passphrase: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    sealed: Optional[import_secrets.SealedImport] = None,
 ) -> Dict[str, Any]:
     """Restore a complete CoreHub backup from a ZIP archive.
 
     Each domain is restored independently. Pipelines are restored via the
     existing import-all logic (agents-config + per-pipeline YAMLs + UDFs).
     AI settings come last, once the users they belong to exist.
+    ``storage_key``: the storage key the backup was sealed with (the key typed
+    for its export, else the one of the CoreHub that exported it), given
+    for this restore, to open its sealed SMTP password and OIDC client secret
+    (see import_secrets). ``sealed``: the sealed secrets of this restore, which
+    the caller hides from the logs; when None, one of its own, hidden from the
+    logs until the restore ends.
     """
-    import tempfile
-    import shutil
-
     configure_core_hub(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
 
     results: Dict[str, Any] = {}
+    # The sealed SMTP password and OIDC client secret: opened with the storage key, else passed to a CoreHub that opens
+    # them (its SMTP and OIDC PUTs do). What opens is hidden from the logs.
+    own_sealed = sealed is None
+    if sealed is None:
+        sealed = _sealed_import(token, storage_key, registry=import_plan.SECRETS)
 
-    # Extract ZIP contents to a temporary directory
-    extract_dir = Path(tempfile.gettempdir()) / f"corehub_restore_{int(time.time())}"
-    extract_dir.mkdir(parents=True, exist_ok=True)
+    # Extract ZIP contents to a temporary directory of this restore's own (owner-only): restores run in worker
+    # threads, so two of them may run at once, even within the same second.
+    extract_dir = Path(tempfile.mkdtemp(prefix="corehub_restore_"))
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
             _safe_extract_zip(zf, extract_dir)
@@ -4015,7 +4267,7 @@ def import_full_corehub_backup(
             ("global_configs", _GLOBAL_CONFIGS_BACKUP_FILE,
              lambda data: import_global_configs(**connection, configs=data)),
             ("smtp", _SMTP_BACKUP_FILE,
-             lambda data: import_smtp_settings(**connection, smtp_data=data)),
+             lambda data: import_smtp_settings(**connection, smtp_data=data, sealed=sealed)),
             ("webhooks", _WEBHOOKS_BACKUP_FILE,
              lambda data: import_webhooks_config(**connection, webhooks_data=data)),
             ("thresholds", _THRESHOLDS_BACKUP_FILE,
@@ -4025,7 +4277,7 @@ def import_full_corehub_backup(
             ("users", _USERS_BACKUP_FILE,
              lambda data: import_users(**connection, users_data=data)),
             ("oidc", _OIDC_BACKUP_FILE,
-             lambda data: import_oidc_config(**connection, oidc_data=data)),
+             lambda data: import_oidc_config(**connection, oidc_data=data, sealed=sealed)),
             # User groups, then the policies of each user: both need the users restored above
             ("user_groups", USER_GROUPS_FILENAME,
              lambda data: restore_safely(USER_GROUPS_FILENAME, lambda: import_user_groups(**connection, groups_data=data))),
@@ -4046,6 +4298,8 @@ def import_full_corehub_backup(
         results["ai_settings"] = _restore_ai_settings_file(extract_dir, token, ai_settings_passphrase)
 
     finally:
+        if own_sealed:
+            import_plan.SECRETS.discard(sealed)
         shutil.rmtree(extract_dir, ignore_errors=True)
 
     return results
@@ -4568,6 +4822,8 @@ class PartialPipelineImportError(RuntimeError):
 def _short_import_failure_reason(error: BaseException) -> str:
     """One short line for an import failure: the connection reason when CoreHub could not reach the agent's
     database, else the ``exceptionMessage`` of the CoreHub answer (the full text goes to the debug log)."""
+    if isinstance(error, import_secrets.SealedSecretRefused):
+        return str(error)  # names the sealed field and what to do: never cut short
     text = str(error)
     if credentials_failure_is_recoverable(error):
         return short_connection_reason(text)
@@ -4672,21 +4928,33 @@ def short_connection_reason(error_text: str) -> str:
     return f"can't connect to {where} ({first[:120].rstrip('.')})"
 
 
+def put_agent_credentials(token: str, pipeline_id: Any, agent_id: Any, host_credentials: Any,
+                          custom_host_credentials: Any, subject: str) -> Any:
+    """PUT the credentials of a pipeline agent; CoreHub's refusal of a sealed one names it (``SealedSecretRefused``)."""
+    fields = import_secrets.sealed_fields((host_credentials, import_secrets.HOST_CREDENTIALS),
+                                          (custom_host_credentials, import_secrets.CUSTOM_CREDENTIALS))
+    return put_sealed_config(
+        f"/pipelines/{pipeline_id}/agents/{agent_id}/config/credentials", token,
+        {"hostCredentials": host_credentials, "customHostCredentials": custom_host_credentials}, fields,
+        f"the credentials of {subject}")
+
+
+def put_agent_specific_config(token: str, pipeline_id: Any, agent_id: Any, specific_conf: Any, subject: str) -> Any:
+    """PUT the specific configuration of a pipeline agent (sealed values have field paths
+    ``specificConfiguration.<key>``); CoreHub's refusal of a sealed one names it (``SealedSecretRefused``)."""
+    fields = import_secrets.sealed_fields((specific_conf, import_secrets.SPECIFIC_CONFIGURATION))
+    return put_sealed_config(f"/pipelines/{pipeline_id}/agents/{agent_id}/config/specific", token,
+                             {"configuration": specific_conf}, fields, f"the specific configuration of {subject}")
+
+
 def _put_agent_credentials_or_record(
     token, pipeline_id, agent_id, agent_type, agent_tag, host_credentials, custom_host_credentials,
     credentials_pending, continue_on_credentials_failure,
 ):
     """PUT the agent's credentials; a recoverable failure is recorded in ``credentials_pending`` when asked to."""
     try:
-        fetch_core_hub(
-            f"/pipelines/{pipeline_id}/agents/{agent_id}/config/credentials",
-            method="PUT",
-            token=token,
-            body={
-                "hostCredentials": host_credentials,
-                "customHostCredentials": custom_host_credentials,
-            },
-        )
+        put_agent_credentials(token, pipeline_id, agent_id, host_credentials, custom_host_credentials,
+                              f"{str(agent_type).upper()} agent {agent_tag} (id {agent_id})")
     except Exception as error:  # pylint: disable=broad-except
         if not (continue_on_credentials_failure and credentials_failure_is_recoverable(error)):
             raise
@@ -4698,12 +4966,7 @@ def _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, cred
     """PUT the agent's specific configuration. Sent even when the credentials are pending: whether
     CoreHub takes it without working credentials is not known, so a refusal is recorded, not fatal."""
     try:
-        fetch_core_hub(
-            f"/pipelines/{pipeline_id}/agents/{agent_id}/config/specific",
-            method="PUT",
-            token=token,
-            body={"configuration": specific_conf},
-        )
+        put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, f"agent {agent_id}")
     except Exception as error:  # pylint: disable=broad-except
         pending = [p for p in credentials_pending if p["agentId"] == str(agent_id)]
         if not pending:
@@ -4742,9 +5005,12 @@ def _bind_config_agent(
     )
     bound_agents.append(f"{agent_type.upper()} {agent_tag} (id={agent_id})")
 
-    # Extract certificate info before processing credentials
-    host_credentials = dict(conf_agent.get("hostCredentials") or {})
-    # A masked secret of the backup is no value: Core Hub would store the placeholder as the secret
+    # Extract certificate info before processing credentials.
+    # A masked secret of the backup is no value: never sent as the mask, nor as CoreHub's placeholder, which CoreHub
+    # refuses for a new agent (the import refuses an agent with one before anything is created): left out, which the
+    # result's warnings say (_left_out_warnings).
+    host_credentials = import_secrets.without_not_exported(conf_agent.get("hostCredentials"),
+                                                           import_secrets.HOST_CREDENTIALS)
     custom_host_credentials = drop_masked_custom_secrets(conf_agent.get("customHostCredentials"))
     # An HTTP agent discovers its Courier definitions: they must exist before it is configured.
     custom_host_credentials = _restore_courier_block(token, pipeline_id, agent_id, conf_agent, custom_host_credentials)
@@ -4775,7 +5041,8 @@ def _bind_config_agent(
 
     # Apply specific configuration if present. Sent even when the credentials are pending: whether
     # CoreHub takes it without working credentials is not known, so a refusal is recorded, not fatal.
-    specific_conf = conf_agent.get("specificConfiguration") or {}
+    specific_conf = import_secrets.without_not_exported(conf_agent.get("specificConfiguration"),
+                                                        import_secrets.SPECIFIC_CONFIGURATION)
     if specific_conf:
         _put_agent_specific_config(token, pipeline_id, agent_id, specific_conf, credentials_pending)
 
@@ -4852,6 +5119,20 @@ def _create_config_only_pipeline(token, pipeline_name):
     return pipeline_id
 
 
+def _left_out_warnings(agents_cfg: List[Any], pipeline_name: str) -> List[str]:
+    """The secrets of the agents that the config does not hold, which the import leaves out (field paths, never a
+    value), logged: they are to be entered in Core Hub."""
+    warnings = []
+    for conf_agent in agents_cfg:
+        left_out = import_secrets.not_exported_fields(conf_agent) if isinstance(conf_agent, dict) else []
+        if left_out:
+            warnings.append(f"Agent {conf_agent.get('agentTag')}: secrets the config does not hold were left out, "
+                            f"to be entered in Core Hub: {', '.join(left_out)}")
+    for warning in warnings:
+        logger.warning("%s (pipeline %s)", warning, pipeline_name)
+    return warnings
+
+
 def _sign_in_warnings(agents_cfg: List[Any], pipeline_name: str) -> List[str]:
     """The connections of a restored pipeline a user must sign in to, logged. A warning, never a failure: the
     agents are restored, their connections just have no sign-in yet."""
@@ -4873,6 +5154,12 @@ def import_pipeline_config_only(
     continue_on_credentials_failure: bool = False,
 ) -> Dict[str, Any]:
     """Create a pipeline and bind agents from a single config object.
+
+    A secret of an agent that the config does not hold (``*******``, ``<hidden>``) is left out: never sent as the
+    mask, nor as CoreHub's placeholder, which CoreHub refuses for the new agents this binds, and the result's
+    ``warnings`` name it. The import of a backup refuses such an agent before calling, naming the field; ``duplicate_pipeline``
+    does not: the credentials it reads from CoreHub hold the placeholder for every secret but the password it is
+    given, so the new agents get none of those, and they are entered in CoreHub.
 
     ``continue_on_credentials_failure`` (env GS_IMPORT_CONTINUE_ON_CREDENTIALS_FAILURE): a credentials PUT that
     fails on a connection error or a 5xx no longer stops the import: the agent is listed under
@@ -4926,6 +5213,7 @@ def import_pipeline_config_only(
 
     bound_agents: List[str] = []
     credentials_pending: List[Dict[str, Any]] = []
+    left_out = _left_out_warnings(agents_cfg, pipeline_name)
     try:
         # Bind each configured agent to the pipeline and apply its settings
         for conf_agent in agents_cfg:
@@ -4944,7 +5232,7 @@ def import_pipeline_config_only(
     result = {
         "pipelineId": pipeline_id,
         "pipelineName": pipeline_name,
-        "warnings": _sign_in_warnings(agents_cfg, pipeline_name),
+        "warnings": left_out + _sign_in_warnings(agents_cfg, pipeline_name),
     }
     if credentials_pending:
         result["credentialsPending"] = credentials_pending
@@ -5160,6 +5448,7 @@ def duplicate_pipeline(
         raise RuntimeError(f"Failed to create duplicated pipeline: {exc}") from exc
 
     new_pipeline_id = result.get("pipelineId")
+    import_warnings = result.get("warnings") or []
     entity_clone_status = "skipped"
     entity_clone_errors: list[str] = []
     udf_clone_status = "skipped"
@@ -5323,6 +5612,7 @@ def duplicate_pipeline(
         "udfCloneStatus": udf_clone_status,
         "udfCloneErrors": udf_clone_errors or None,
         "entityCloneDetailedErrors": detailed_entity_errors or None,
+        "warnings": import_warnings or None,
     }
 
 

@@ -13,6 +13,7 @@ real HTTP requests are made.
 """
 
 import io
+import shutil
 import tempfile
 import logging
 import sys
@@ -600,12 +601,13 @@ class ExportGlobalConfigsTests(unittest.TestCase):
 
 
 class ExportSmtpSettingsTests(unittest.TestCase):
-    """Verify export_smtp_settings fetches SMTP configuration with include_secrets."""
+    """Verify export_smtp_settings honours include_secrets: the password is masked, or sealed, never in clear."""
 
-    def test_includes_password_with_include_secrets(self):
+    def test_masks_the_password_unless_secrets_are_included(self):
         import automator_app.corehub as corehub
 
-        def fake_fetch(path, **kwargs):
+        def fake_fetch(path, params=None, **kwargs):
+            self.assertIsNone(params, "the password is not asked for when it is not exported")
             return {
                 "host": "smtp.example.com",
                 "port": 587,
@@ -620,7 +622,29 @@ class ExportSmtpSettingsTests(unittest.TestCase):
 
         smtp = result["smtp"]
         self.assertEqual(smtp["host"], "smtp.example.com")
-        self.assertEqual(smtp["password"], "supersecret")
+        self.assertEqual(smtp["password"], "*******")
+
+    def test_seals_the_password_with_core_hub_when_secrets_are_included(self):
+        import automator_app.corehub as corehub
+
+        calls = []
+
+        def fake_fetch(path, method="GET", params=None, body=None, **kwargs):
+            calls.append((method, path, body))
+            if path == "/metadata/secrets/seal":
+                return {"values": [{"field": item["field"], "value": "enc:v1:600000:c2FsdA==:aXY=:" + item["field"]}
+                                   for item in body["values"]], "defaultStorageKey": False}
+            self.assertEqual(params, {"include_secrets": "true"})
+            return {"host": "smtp.example.com", "password": "supersecret"}
+
+        with mock.patch.object(corehub, "fetch_core_hub", side_effect=fake_fetch):
+            result = corehub.export_smtp_settings(
+                token="tok", base_url="http://test", use_ssl=False, skip_verify=False, include_secrets=True,
+            )
+
+        self.assertEqual(result["smtp"]["password"], "enc:v1:600000:c2FsdA==:aXY=:smtp.password")
+        seal_bodies = [body for method, path, body in calls if path == "/metadata/secrets/seal"]
+        self.assertEqual(seal_bodies, [{"values": []}, {"values": [{"field": "smtp.password", "value": "supersecret"}]}])
 
     def test_handles_non_dict_response(self):
         import automator_app.corehub as corehub
@@ -787,7 +811,8 @@ class ExportFullCorehubBackupTests(unittest.TestCase):
                 self.assertEqual(global_cfg["release_channel"]["channel"], "stable")
 
                 smtp_cfg = yaml.safe_load(zf.read("smtp.yaml").decode("utf-8"))
-                self.assertEqual(smtp_cfg["smtp"]["password"], "secret")
+                # Secrets were not asked for: the password is masked, as everywhere else
+                self.assertEqual(smtp_cfg["smtp"]["password"], "*******")
 
                 webhooks_cfg = yaml.safe_load(zf.read("webhooks.yaml").decode("utf-8"))
                 self.assertTrue(webhooks_cfg["webhooks"]["enabled"])
@@ -946,6 +971,8 @@ class ImportSmtpSettingsTests(unittest.TestCase):
             self.assertEqual(path, "/global-config/smtp")
             self.assertEqual(method, "PUT")
             self.assertEqual(kwargs["body"]["host"], "smtp.example.com")
+            # Core Hub refuses SMTP settings without a password: none in the backup is sent blank (keep yours).
+            self.assertEqual("", kwargs["body"]["password"])
             return {"status": "ok"}
 
         with mock.patch.object(corehub, "fetch_core_hub", side_effect=fake_fetch):
@@ -1140,6 +1167,71 @@ class ImportFullCorehubBackupTests(unittest.TestCase):
         # pipelines.zip is not present in this test ZIP
         self.assertEqual(result["pipelines"]["status"], "skipped")
 
+    def test_two_restores_at_once_each_restore_their_own_backup(self):
+        """The restore route runs in a worker thread: two restores may run at once, even within the same second.
+        Each extracts its backup into a folder of its own, so neither restores the other's files, nor deletes them
+        while the other still reads them; and both folders are gone afterwards."""
+        import threading
+
+        import automator_app.corehub as corehub
+
+        def backup(name):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as zf:
+                zf.writestr("global-configs.yaml", yaml.safe_dump({"session": {"timeout": name}}))
+                zf.writestr("webhooks.yaml", yaml.safe_dump({"webhooks": {"value": [{"id": name}]}}))
+                zf.writestr("thresholds.yaml", yaml.safe_dump({"thresholds": {"owner": name}}))
+                zf.writestr("oidc.yaml", yaml.safe_dump({"oidc_auth_url": {"url": f"https://{name}"}}))
+            return buffer.getvalue()
+
+        # Both restores have extracted their backup before either reads a file of it and sends it to Core Hub.
+        started = threading.Barrier(2, timeout=10)
+        lock = threading.Lock()
+        puts = {"tok-a": {}, "tok-b": {}}
+        first_call = set()
+
+        def fetch(path, method="GET", token=None, body=None, **kwargs):
+            with lock:
+                first = token not in first_call
+                first_call.add(token)
+            if first:
+                started.wait()
+            if method == "PUT":
+                with lock:
+                    puts[token][path] = body
+            return {}
+
+        temp_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_root, True)
+        results, errors = {}, []
+
+        def restore(token, name):
+            try:
+                results[name] = corehub.import_full_corehub_backup(
+                    token=token, base_url="http://test", use_ssl=False, skip_verify=False, zip_bytes=backup(name))
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        with mock.patch.object(corehub, "fetch_core_hub", side_effect=fetch), \
+                mock.patch("time.time", return_value=1_763_000_000.0), \
+                mock.patch.object(tempfile, "tempdir", temp_root):
+            threads = [threading.Thread(target=restore, args=("tok-a", "a")),
+                       threading.Thread(target=restore, args=("tok-b", "b"))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+
+        self.assertEqual([], errors)
+        for token, name in (("tok-a", "a"), ("tok-b", "b")):
+            with self.subTest(restore=name):
+                self.assertEqual({"timeout": name}, puts[token]["/global-config/session"])
+                self.assertEqual([{"id": name}], puts[token]["/global-config/webhooks"])
+                self.assertEqual({"owner": name}, puts[token]["/global-config/thresholds"])
+                self.assertEqual({"url": f"https://{name}"}, puts[token]["/oidc/auth-url"])
+                self.assertEqual("restored", results[name]["thresholds"]["thresholds"]["status"])
+        self.assertEqual([], list(Path(temp_root).iterdir()), "each restore removes its own folder")
+
 
 class FetchGlobalNotificationConfigTests(unittest.TestCase):
     """Verify fetch_global_notification_config fetches SMTP with include_secrets."""
@@ -1160,10 +1252,13 @@ class FetchGlobalNotificationConfigTests(unittest.TestCase):
         self.assertEqual(result["password"], "*******")
         self.assertEqual(result["smtpServer"], "smtp.example.com")
 
-    def test_fetches_smtp_with_secrets_reveals_password(self):
+    def test_fetches_smtp_with_secrets_seals_password(self):
         import automator_app.corehub as corehub
 
-        def fake_fetch(path, params=None, **kwargs):
+        def fake_fetch(path, params=None, body=None, **kwargs):
+            if path == "/metadata/secrets/seal":
+                return {"values": [{"field": v["field"], "value": "enc:v1:sealed"} for v in body["values"]],
+                        "defaultStorageKey": False}
             self.assertEqual(path, "/global-config/smtp")
             self.assertEqual(params, {"include_secrets": "true"})
             return {"smtpServer": "smtp.example.com", "password": "real-pass"}
@@ -1174,7 +1269,7 @@ class FetchGlobalNotificationConfigTests(unittest.TestCase):
                 include_secrets=True,
             )
 
-        self.assertEqual(result["password"], "real-pass")
+        self.assertEqual(result["password"], "enc:v1:sealed")
 
     def test_returns_none_on_failure(self):
         import automator_app.corehub as corehub
@@ -1350,6 +1445,8 @@ class ExportGlobalConfigYamlTests(unittest.TestCase):
             }
             return routes.get(path, {})
 
+        # This Core Hub cannot seal (it answers the seal probe with nothing) and no storage key is given for the
+        # export (a key configured on the Automator would not seal it either).
         with mock.patch.object(corehub, "fetch_pipeline_entities", return_value=entities), \
              mock.patch.object(corehub, "build_entities_maps", return_value={"ent-DRIVERS": entities[0]}), \
              mock.patch.object(corehub, "fetch_groups_map", return_value=({}, {}, {})), \
@@ -1368,7 +1465,10 @@ class ExportGlobalConfigYamlTests(unittest.TestCase):
         data = yaml.safe_load(text)
         self.assertIn("globalNotifications", data)
         self.assertEqual(data["globalNotifications"]["smtpServer"], "smtp.example.com")
-        self.assertEqual(data["globalNotifications"]["password"], "real-pass")
+        # Nothing can seal it: masked, never in clear, and the YAML says why
+        self.assertEqual(data["globalNotifications"]["password"], "*******")
+        self.assertNotIn("real-pass", text)
+        self.assertIn("# WARNING: Secrets were masked, not exported", text)
 
     def test_single_yaml_export_can_skip_global_notifications(self):
         import automator_app.corehub as corehub
@@ -1393,7 +1493,7 @@ class ExportGlobalConfigYamlTests(unittest.TestCase):
 
 
 class ImportGlobalNotificationsTests(unittest.TestCase):
-    """Verify import_global_notifications restores SMTP and drops masked passwords."""
+    """Verify import_global_notifications restores SMTP and sends masked passwords blank (Core Hub keeps its own)."""
 
     def test_restores_smtp_with_real_password(self):
         import automator_app.corehub as corehub
@@ -1420,7 +1520,8 @@ class ImportGlobalNotificationsTests(unittest.TestCase):
         self.assertEqual(put_calls[0][0], "/global-config/smtp")
         self.assertEqual(put_calls[0][1]["password"], "real-pass")
 
-    def test_drops_masked_password_to_preserve_existing(self):
+    def test_sends_a_masked_password_blank_to_preserve_existing(self):
+        """Core Hub keeps its stored password for a blank one, and refuses SMTP settings that leave it out."""
         import automator_app.corehub as corehub
 
         put_calls: list[tuple[str, Any]] = []
@@ -1428,6 +1529,8 @@ class ImportGlobalNotificationsTests(unittest.TestCase):
         def fake_fetch(path, method="GET", **kwargs):
             if method == "PUT":
                 put_calls.append((path, kwargs.get("body")))
+                if "password" not in kwargs.get("body"):
+                    raise RuntimeError("CoreHub request PUT /global-config/smtp failed: 400 Client Error")
             return {"status": "ok"}
 
         for sentinel in ("*******", "<hidden>"):
@@ -1444,7 +1547,7 @@ class ImportGlobalNotificationsTests(unittest.TestCase):
                 )
 
             self.assertEqual(result["status"], "restored")
-            self.assertNotIn("password", put_calls[0][1])
+            self.assertEqual("", put_calls[0][1]["password"])
 
     def test_skips_when_no_global_notifications_key(self):
         import automator_app.corehub as corehub

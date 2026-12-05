@@ -45,7 +45,7 @@ BUNDLED_MODULES = (
     "commons", "create_all_entities", "create_all_tables", "create_user_defined_functions", "entity_mapping",
     "field_function_utils", "function_collection", "import_options", "fan_in", "table_target_schema", "connect_portable", "hub_first_login",
     "import_plan", "courier_support", "courier_inbound_support", "courier_routine_entities", "multi_member", "technical_fields", "utils.log", "utils.core_hub_client", "transactions_audit", "utils.gluesync_sdk_client",
-    "utils.udf_signature", "utils.redact", "utils.chronos_client",
+    "utils.udf_signature", "utils.redact", "utils.chronos_client", "utils.storage_key",
 )
 
 USAGE = """\

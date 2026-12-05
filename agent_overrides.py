@@ -40,7 +40,9 @@ JSON of ``GS_IMPORT_AGENT_OVERRIDES``, then what the caller passes (the Automato
 Passwords are never read from the mapping (a ``password`` key is refused): an agent's password comes from the
 environment variable ``GS_IMPORT_AGENT_PASSWORD_<TAG>`` (tag upper-cased, anything not A-Z/0-9 turned into
 ``_``: ``mssql-ct`` -> ``GS_IMPORT_AGENT_PASSWORD_MSSQL_CT``), or from the variable an entry names under
-``passwordEnv``. Nothing here ever logs or returns a password.
+``passwordEnv``. Nothing here ever logs or returns a password. A variable that holds a secret of the Automator
+itself (the CoreHub storage key) is never an agent password: naming it is refused, so that nobody signed in to the
+Automator can send it to a host of their choice.
 """
 
 import json
@@ -48,9 +50,15 @@ import os
 import re
 from typing import Any, Dict, List, Mapping, Optional
 
+import import_secrets
+from utils.redact import redact
+from utils.storage_key import STORAGE_KEY_ENV
+
 ENV_INLINE = "GS_IMPORT_AGENT_OVERRIDES"
 ENV_FILE = "GS_IMPORT_AGENT_OVERRIDES_FILE"
 PASSWORD_ENV_PREFIX = "GS_IMPORT_AGENT_PASSWORD_"
+# The variables of the Automator's own secrets, never read as an agent password (compared ignoring case).
+NOT_A_PASSWORD_ENV = (STORAGE_KEY_ENV,)
 
 # override field -> hostCredentials key of agents-config.yaml
 FIELDS = {"host": "host", "port": "port", "database": "databaseName", "databaseName": "databaseName",
@@ -85,6 +93,13 @@ def _default_password_var(agent: Dict[str, Any], entry: Dict[str, Any]) -> Optio
         return str(entry["passwordEnv"])
     tag = agent.get("agentTag")
     return password_env_name(tag) if tag is not None and str(tag).strip() else None
+
+
+def refuse_reserved_env(name: Any, where: str) -> None:
+    """AgentOverrideError when ``name`` is the variable of one of the Automator's own secrets (see the module)."""
+    if str(name).strip().upper() in NOT_A_PASSWORD_ENV:
+        raise AgentOverrideError(f"{where} names {str(name).strip()}, which holds the Core Hub storage key, never an "
+                                 "agent password: name the variable that holds the agent's password")
 
 
 def _agent_label(agent: Dict[str, Any]) -> str:
@@ -137,6 +152,8 @@ def _parsed_entry(key: Any, entry: Any, origin: str) -> Dict[str, Any]:
         raise AgentOverrideError(f"{origin}: the override of {key!r} must be an object")
     for field in entry:
         _check_entry_field(key, field, origin)
+    if entry.get("passwordEnv"):
+        refuse_reserved_env(entry["passwordEnv"], f"{origin}: passwordEnv of {key!r}")
     if "port" in entry:
         try:
             entry = {**entry, "port": int(entry["port"])}
@@ -208,6 +225,39 @@ def _overridden_credentials(creds: Dict[str, Any], entry: Dict[str, Any], change
         creds[target] = value
 
 
+def _merged_custom(current: Any, given: Any, path: str, changed: List[str]) -> Any:
+    """``given`` laid over ``current``, the backup's value at ``path``: a map is merged key by key, so an override
+    names only what it changes (a nested secret the backup does not hold, say); anything else replaces the value.
+    Each change is noted in ``changed``, its value masked when it is a secret (see :func:`_shown`)."""
+    if isinstance(given, dict) and isinstance(current, dict):
+        merged = dict(current)
+        for key, value in given.items():
+            merged[key] = _merged_custom(current.get(key), value, f"{path}.{key}", changed)
+        return merged
+    if current != given:
+        changed.append(f"{path}={_shown(path, current, given)}")
+    return given
+
+
+def _holds_left_out(value: Any) -> bool:
+    """Whether ``value`` is, or holds at any depth, a secret an export left out (``*******``, ``<hidden>``)."""
+    if isinstance(value, dict):
+        return any(_holds_left_out(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_holds_left_out(item) for item in value)
+    return import_secrets.is_not_exported(value)
+
+
+def _shown(path: str, current: Any, given: Any) -> Any:
+    """What the change line, which reaches the log and the import's notes, shows of ``given``: masked whole when it
+    replaces a secret the backup does not hold, whatever its key (the import refuses any such value, and the overrides
+    are a way to give it), else with the secrets its keys name masked, at any depth."""
+    if _holds_left_out(current):
+        return "***"
+    key = path.rsplit(".", 1)[-1]
+    return redact({key: given})[key]
+
+
 def _apply_to_agent(agent: Dict[str, Any], entry: Dict[str, Any], env: Mapping[str, str]) -> Optional[str]:
     """Apply one agent's override and password, in place; the change line (no password), or None."""
     label = _agent_label(agent)
@@ -221,12 +271,9 @@ def _apply_to_agent(agent: Dict[str, Any], entry: Dict[str, Any], env: Mapping[s
     elif entry.get("passwordEnv"):
         raise AgentOverrideError(f"{label}: passwordEnv names {password_var}, which is not set")
     if "customHostCredentials" in entry:
-        custom = dict(agent.get("customHostCredentials") or {})
-        for ck, cv in entry["customHostCredentials"].items():
-            if custom.get(ck) != cv:
-                changed.append(f"customHostCredentials.{ck}={cv}")
-            custom[ck] = cv
-        agent["customHostCredentials"] = custom
+        custom = agent.get("customHostCredentials") if isinstance(agent.get("customHostCredentials"), dict) else {}
+        agent["customHostCredentials"] = _merged_custom(custom, entry["customHostCredentials"],
+                                                        "customHostCredentials", changed)
     if not changed:
         return None
     agent["hostCredentials"] = creds

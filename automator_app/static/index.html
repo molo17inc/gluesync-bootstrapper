@@ -209,7 +209,7 @@
                   <legend>Export options</legend>
                   <label
                     class="checkbox-label"
-                    title="Secrets are encrypted with AES256 using your database storage key which is saved within your 'bootstrap-core-hub.json' under the key gluesync-storage-key"
+                    title="Secrets are sealed (enc:v1, AES-256-GCM) with a Core Hub storage key, the storageKey of its bootstrap-core-hub.json: they open only on a Core Hub with the same storage key. Core Hub shows them to a SUPER_ADMIN only. With a storage key typed below the Automator seals them with it; without one a Core Hub that can seal secrets (one with the metadata export) seals them with its own; else they are masked. A key configured on the Automator (GLUESYNC_STORAGE_KEY) never seals an export."
                   >
                     <input
                       type="checkbox"
@@ -219,10 +219,61 @@
                     Include secrets
                   </label>
                   <span class="hint-text"
-                    >Secrets are encrypted with AES256 using your database
-                    storage key which is saved within your
-                    "bootstrap-core-hub.json" under the key
-                    gluesync-storage-key</span
+                    >Secrets are sealed (enc:v1) with a Core Hub storage key
+                    (storageKey in its "bootstrap-core-hub.json"): the export
+                    opens only on a Core Hub with the same storage key. When
+                    they cannot be sealed they are masked, and the export says
+                    why. Webhooks are not part of these exports: the API's full
+                    Core Hub backup and webhooks export write their secrets in
+                    clear (Core Hub cannot restore them sealed yet) and say
+                    so.</span
+                  >
+                  <label id="export-storage-key-label" hidden>
+                    Core Hub storage key (optional)
+                    <input
+                      type="password"
+                      id="export-storage-key"
+                      autocomplete="new-password"
+                      aria-describedby="export-storage-key-hint"
+                    />
+                  </label>
+                  <!-- Not a password field, so that no browser pairs it with the one above: a strong password the
+                       browser suggests there, accepted by mistake, then fills that field only, the two entries
+                       differ and the export is refused (a random key would seal secrets that open nowhere). Masked
+                       by CSS; kept out of form history, spellcheck and password managers. -->
+                  <label id="export-storage-key-confirm-label" hidden>
+                    Type the storage key again
+                    <input
+                      type="text"
+                      id="export-storage-key-confirm"
+                      class="masked-text"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      autocorrect="off"
+                      spellcheck="false"
+                      data-1p-ignore
+                      data-lpignore="true"
+                      data-bwignore
+                      aria-describedby="export-storage-key-hint"
+                    />
+                  </label>
+                  <span class="hint-text" id="export-storage-key-hint" hidden
+                    >Typed, it seals the secrets here, with this key, and Core
+                    Hub is not asked to: to move pipelines to an installation
+                    with another storage key, or from a Core Hub that cannot
+                    seal secrets (one without the metadata export). Sealed with
+                    it, the secrets open only with exactly
+                    this key: a Core Hub opens them only if it is its storage
+                    key. Type it twice: the export starts only when both
+                    match, as a key mistyped would seal secrets that open
+                    nowhere. Left empty, a Core Hub that can seal secrets (one
+                    with the metadata export) seals them with its own key
+                    (signed in as a SUPER_ADMIN), else they are masked:
+                    a key configured on the Automator is never used. Core Hub
+                    shows the secrets to a SUPER_ADMIN only: signed in as another
+                    user they are masked, with or without a key. It is the
+                    storageKey of the Core Hub's "bootstrap-core-hub.json"; it is
+                    sent with this export only and never stored.</span
                   >
                 </fieldset>
                 <fieldset class="fieldset">
@@ -448,6 +499,30 @@
                     entities, schedules and UDFs
                     <input type="file" id="import-all-file" accept=".zip" />
                   </label>
+                  <label>
+                    Core Hub storage key the backup was sealed with
+                    (optional)
+                    <input
+                      type="password"
+                      id="import-storage-key"
+                      autocomplete="new-password"
+                      aria-describedby="import-storage-key-hint"
+                    />
+                  </label>
+                  <span class="hint-text" id="import-storage-key-hint"
+                    >Opens the sealed secrets of a backup exported with
+                    "Include secrets": the storage key typed for its export,
+                    else the storageKey of the "bootstrap-core-hub.json" of the
+                    Core Hub that exported it (the backup's
+                    "secrets-warnings.txt" says when a key typed for the export
+                    sealed it). Needed to open them here: the key configured on
+                    the Automator is used only by the headless importer, never
+                    by this page. Not needed when this Core Hub has that storage
+                    key and can open sealed secrets (one with the metadata
+                    export, signed in as a SUPER_ADMIN), except for the values
+                    of Courier headers: Core Hub does not open those, only the
+                    key does. Sent with each request only, never stored.</span
+                  >
                   <div class="button-group">
                     <button
                       type="button"
@@ -462,7 +537,11 @@
                     <summary>Advanced: Validate / Import All without Customize</summary>
                     <p class="hint-text">
                       Backups with masked passwords need Customize to enter SOURCE/TARGET passwords.
-                      Validate and Import All stay available for archives that already have real secrets.
+                      Validate and Import All stay available for archives that already have real passwords.
+                      Other secrets a backup leaves out (TLS passwords, connection strings, secrets of the
+                      custom credentials or of the specific configuration) are written into agents-config.yaml
+                      (those of the custom credentials also through the agent overrides): no Core Hub keeps them
+                      for the agents the import creates, so the import refuses them until they are given.
                     </p>
                     <div class="button-group">
                       <button

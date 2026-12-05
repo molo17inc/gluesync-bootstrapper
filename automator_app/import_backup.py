@@ -35,6 +35,17 @@ only read) and exits 1 when the preview finds a problem.
 The Core Hub password is read from the environment (``--password-env``, default GS_COREHUB_PASSWORD), never
 from a flag. Agent passwords come from ``GS_IMPORT_AGENT_PASSWORD_<TAG>`` (see agent_overrides.py).
 
+Sealed secrets (``enc:v1:``, an export "with secrets") are opened with the storage key the backup was sealed with
+(the key typed for its export, else the one of the Core Hub that exported it): the variable ``--storage-key-env``
+names, else GLUESYNC_STORAGE_KEY, else the storageKey of bootstrap-core-hub.json (utils/storage_key.py); never from a
+flag. Whoever runs this command has that key, so it is
+handed to the import as the key of this job, whatever the Core Hub user's role (it is never copied into the
+environment the plan's passwordRef reads). This is the only path where the configured key opens anything: the web UI
+and the API open sealed secrets only with a key given with the request. Without it a Core Hub that can open sealed
+secrets (one with the metadata export) opens them for a SUPER_ADMIN; otherwise they count as masked: a password needs
+what the password of a masked backup needs, any other secret is written into agents-config.yaml (custom credentials
+also through the agent overrides), else the import refuses the pipeline (see import_secrets.py).
+
 Exit code: 0 every pipeline fully imported; 2 a pipeline was created/resumed but only partially restored (an
 entity failed or was not created); 1 nothing was imported (or the archive / overrides were refused).
 """
@@ -58,6 +69,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         help="Core Hub user (env GS_COREHUB_USERNAME; default admin)")
     parser.add_argument("--password-env", default="GS_COREHUB_PASSWORD",
                         help="environment variable holding the Core Hub password (default GS_COREHUB_PASSWORD)")
+    parser.add_argument("--storage-key-env", metavar="NAME",
+                        help="environment variable holding the storage key the backup was sealed with (the key "
+                             "typed for its export, else the one of the Core Hub that exported it), to open its "
+                             "sealed secrets (default: GLUESYNC_STORAGE_KEY, else the storageKey of "
+                             "bootstrap-core-hub.json)")
     parser.add_argument("--use-ssl", action=argparse.BooleanOptionalAction, default=None,
                         help="talk to Core Hub over HTTPS (default: when --base-url starts with https://)")
     parser.add_argument("--skip-verify", action="store_true", help="do not verify the Core Hub TLS certificate")
@@ -79,7 +95,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--write-plan", metavar="FILE",
                         help="write the draft plan of the ZIP (every pipeline and table) to FILE and exit; offline")
     parser.add_argument("--dry-run", action="store_true",
-                        help="print what the import would do (only GET requests to Core Hub) and exit")
+                        help="print what the import would do (Core Hub is only read) and exit")
     args = parser.parse_args(argv)
     if args.resume_from_pipeline and not (args.resume_pipeline_id or os.getenv("GS_IMPORT_RESUME_PIPELINE_ID")):
         parser.error("--resume-from-pipeline needs --resume-pipeline-id <id of the pipeline to resume on Core Hub>; "
@@ -89,13 +105,13 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-def _write_plan(args: argparse.Namespace, contents: bytes) -> int:
+def _write_plan(args: argparse.Namespace, contents: bytes, key: Any = None) -> int:
     import json  # pylint: disable=import-outside-toplevel
     from fastapi import HTTPException  # pylint: disable=import-outside-toplevel
     from . import app  # pylint: disable=import-outside-toplevel
 
     try:
-        analysis = app._analyze_archive(contents)  # pylint: disable=protected-access
+        analysis = app._analyze_archive(contents, storage_key=key)  # pylint: disable=protected-access
     except HTTPException as exc:
         print(f"Cannot analyse {args.zip}: {exc.detail}", file=sys.stderr)
         return 1
@@ -136,6 +152,10 @@ def _print_preview(preview: dict) -> int:
             print(f"  already in the pipeline: {', '.join(item['conflicts'])} (on existing: {item['onExistingEntity']})")
     print(f"Globals: {preview['globals']}")
     print(f"Total: {preview['totals']['pipelines']} pipeline(s), {preview['totals']['entities']} entities")
+    if preview.get("sealedSecrets"):
+        print(preview["sealedSecrets"])
+    for warning in preview.get("warnings") or []:
+        print(f"WARNING: {warning}")
     for error in preview["errors"]:
         print(f"PROBLEM: {error}")
     return 0 if preview["ok"] else 1
@@ -151,6 +171,21 @@ def _export_options_env(args: argparse.Namespace) -> None:
         os.environ["GS_IMPORT_INFER_TARGET_SCHEMA"] = "false"
 
 
+def _storage_key(args: argparse.Namespace) -> tuple[bool, Any]:
+    """``(ok, key)``: the storage key to open the sealed secrets with, as a ``utils.storage_key.StorageKey`` (None
+    without one): the variable ``--storage-key-env`` names, else the configured one. Not ok (after saying so) when
+    that variable is not set. The key itself is never printed, nor copied into the environment."""
+    from utils.storage_key import StorageKey, configured_storage_key, strip_key  # pylint: disable=import-outside-toplevel
+
+    if not args.storage_key_env:
+        return True, configured_storage_key()
+    key = strip_key(os.getenv(args.storage_key_env) or "")
+    if not key:
+        print(f"Set the Core Hub storage key in ${args.storage_key_env}", file=sys.stderr)
+        return False, None
+    return True, StorageKey(key, args.storage_key_env)
+
+
 def _read_zip(args: argparse.Namespace) -> Optional[bytes]:
     """The backup ZIP's bytes; None (after saying why) when it cannot be read."""
     try:
@@ -161,13 +196,13 @@ def _read_zip(args: argparse.Namespace) -> Optional[bytes]:
         return None
 
 
-def _dry_run(args: argparse.Namespace, contents: bytes, plan: Any) -> int:
+def _dry_run(args: argparse.Namespace, contents: bytes, plan: Any, key: Any = None) -> int:
     from fastapi import HTTPException  # pylint: disable=import-outside-toplevel
     from . import app  # pylint: disable=import-outside-toplevel
     from .app import import_plan  # pylint: disable=import-outside-toplevel
     try:
         preview = app._preview_import(contents, plan or import_plan.ImportPlan(),  # pylint: disable=protected-access
-                                      resume_pipeline_id=args.resume_pipeline_id)
+                                      resume_pipeline_id=args.resume_pipeline_id, storage_key=key)
     except HTTPException as exc:
         print(f"Preview refused: {exc.detail}", file=sys.stderr)
         return 1
@@ -176,10 +211,13 @@ def _dry_run(args: argparse.Namespace, contents: bytes, plan: Any) -> int:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parse_args(argv)
+    has_key, key = _storage_key(args)
+    if not has_key:
+        return 1
     if args.write_plan:
         try:
             with open(args.zip, "rb") as handle:
-                return _write_plan(args, handle.read())
+                return _write_plan(args, handle.read(), key)
         except OSError as exc:
             print(f"Cannot read {args.zip}: {exc.strerror}", file=sys.stderr)
             return 1
@@ -212,10 +250,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     state.set_preferences(enable_scheduling=not args.no_scheduling, create_tables=not args.no_create_tables)
 
     if args.dry_run:
-        return _dry_run(args, contents, plan)
+        return _dry_run(args, contents, plan, key)
 
     run_kwargs = {"resume_pipeline_id": args.resume_pipeline_id,
                   "resume_source_pipeline_id": args.resume_from_pipeline}
+    if key is not None:
+        run_kwargs["storage_key"] = key
     if plan is not None:
         run_kwargs.update(plan=plan, plan_env=os.environ)
     try:

@@ -19,6 +19,8 @@
 # Copyright (C) 2025 MOLO17. All rights reserved.
 
 import colorsys
+import contextlib
+import contextvars
 import json
 import os
 import random
@@ -104,20 +106,92 @@ def _connect_chronos(token, max_rounds: int = 30, retry_delay: int = 2) -> Optio
 # Initialize the CoreHub client
 core_hub_client = CoreHubClient(CORE_HUB_URL)
 
+# Guards the global client together with the configuration it was built for (_COREHUB_CONFIG_KEY): a job that starts
+# (core_hub_job) reads the two as one.
+_core_hub_config_lock = threading.RLock()
+
 
 def set_core_hub_client(client: CoreHubClient):
     """Replace the global CoreHub client instance."""
     global core_hub_client
-    core_hub_client = client
+    with _core_hub_config_lock:
+        core_hub_client = client
 
 
 # Last (base_url, use_ssl, skip_verify) applied by configure_core_hub; skip rebuild when unchanged.
 _COREHUB_CONFIG_KEY: Optional[Tuple[str, Optional[bool], Optional[bool]]] = None
 
 
+@dataclass
+class _CoreHubJob:
+    """The Core Hub of a job (see core_hub_job): the configuration it uses and its client for it, the base URL of the
+    session that started it (``home``), that session's 401 re-login (for ``home`` only) and the token it gave."""
+    key: Tuple[Optional[str], Optional[bool], Optional[bool]]
+    home: Optional[str]
+    refresh: Optional[Callable[[], Optional[str]]]
+    client: Optional[CoreHubClient] = None
+    refreshed_token: Optional[str] = None
+
+
+_CORE_HUB_JOB: contextvars.ContextVar[Optional[_CoreHubJob]] = contextvars.ContextVar("core_hub_job", default=None)
+
+
+@contextlib.contextmanager
+def core_hub_job(base_url: Optional[str], *, use_ssl: Optional[bool] = None, skip_verify: Optional[bool] = None,
+                 refresh: Optional[Callable[[], Optional[str]]] = None):
+    """Pin the Core Hub of a session (``base_url`` with its options, and ``refresh``, its 401 re-login) for a job that
+    runs in a worker thread.
+
+    The client is a module global, which a login re-points (configure_core_hub). A job of the Automator (a restore,
+    an import, a validation, a preview, an entity run, an export that runs in a worker thread) runs in a worker thread
+    while the event loop keeps serving, logins included, and the login takes any Core Hub. Within this scope, and in the worker thread it awaits with
+    ``run_in_threadpool`` (which runs in a copy of this context):
+
+    - configure_core_hub of the pinned configuration gives the job's own client, whatever the global one is
+      meanwhile, and the job never re-points the global client;
+    - configure_core_hub of another configuration (the SSL options of an entity run) gives the job a client of its own
+      for it; another base URL also drops the re-login, whose password never goes to a host other than the session's;
+    - fetch_core_hub uses the job's client, and a 401 runs the job's re-login, for the job's token only.
+
+    The token and the base URL the job's code passes come from the session it started with too:
+    ``automator_app.state.AutomatorState.session_job`` pins them and enters this scope. Outside such a scope nothing
+    changes. A scope within a scope keeps the outer pin.
+    """
+    if _CORE_HUB_JOB.get() is not None:
+        yield
+        return
+    key = (base_url, use_ssl, skip_verify)
+    with _core_hub_config_lock:
+        # the global client, when it is the one of this configuration: the job shares its connections
+        client = core_hub_client if _COREHUB_CONFIG_KEY == key else None
+    reset = _CORE_HUB_JOB.set(_CoreHubJob(key, base_url, refresh, client))
+    try:
+        yield
+    finally:
+        _CORE_HUB_JOB.reset(reset)
+
+
+def _job_client(job: _CoreHubJob) -> CoreHubClient:
+    """The client of ``job``, built for its configuration the first time it is needed (never the global one's)."""
+    if job.client is None:
+        base_url, use_ssl, skip_verify = job.key
+        if not base_url:
+            return core_hub_client
+        job.client = CoreHubClient(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
+    return job.client
+
+
+def active_core_hub_client() -> CoreHubClient:
+    """The client of the job in this context (see core_hub_job), else the global one."""
+    job = _CORE_HUB_JOB.get()
+    return _job_client(job) if job is not None else core_hub_client
+
+
 def configure_core_hub(base_url: str, *, use_ssl: Optional[bool] = None, skip_verify: Optional[bool] = None) -> CoreHubClient:
     """
     Configure the CoreHub client with runtime options.
+
+    Within a job (see core_hub_job) only the job's client is configured, never the global one.
 
     Args:
         base_url: CoreHub base URL, with or without scheme.
@@ -127,29 +201,44 @@ def configure_core_hub(base_url: str, *, use_ssl: Optional[bool] = None, skip_ve
     Returns:
         CoreHubClient: The configured client instance.
     """
+    key = (base_url, use_ssl, skip_verify)
+    job = _CORE_HUB_JOB.get()
+    if job is None:
+        return _configure_global_core_hub(key)
+    if job.key != key:
+        if base_url != job.home:
+            # the session's password goes to the session's own Core Hub only
+            job.refresh = None
+        job.key, job.client, job.refreshed_token = key, None, None
+    return _job_client(job)
+
+
+def _configure_global_core_hub(key: Tuple[str, Optional[bool], Optional[bool]]) -> CoreHubClient:
+    """configure_core_hub of the global client."""
     global _COREHUB_CONFIG_KEY
 
-    key = (base_url, use_ssl, skip_verify)
-    if (
-        core_hub_client is not None
-        and _COREHUB_CONFIG_KEY == key
-        and getattr(core_hub_client, "base_url", None) is not None
-    ):
-        # Same Automator session / same Hub: avoid "Reconfiguring…" spam and token reset
-        # on every /api/bulk/target-tables call.
-        return core_hub_client
+    base_url, use_ssl, skip_verify = key
+    with _core_hub_config_lock:
+        if (
+            core_hub_client is not None
+            and _COREHUB_CONFIG_KEY == key
+            and getattr(core_hub_client, "base_url", None) is not None
+        ):
+            # Same Automator session / same Hub: avoid "Reconfiguring…" spam and token reset
+            # on every /api/bulk/target-tables call.
+            return core_hub_client
 
-    logger.info("Reconfiguring CoreHub client: base_url=%s, use_ssl=%s, skip_verify=%s", base_url, use_ssl, skip_verify)
-    os.environ['CORE_HUB_URL'] = base_url
-    if use_ssl is not None:
-        os.environ['SSL_ENABLED'] = 'true' if use_ssl else 'false'
-    if skip_verify is not None:
-        os.environ['SSL_SKIP_VERIFY'] = 'true' if skip_verify else 'false'
+        logger.info("Reconfiguring CoreHub client: base_url=%s, use_ssl=%s, skip_verify=%s", base_url, use_ssl, skip_verify)
+        os.environ['CORE_HUB_URL'] = base_url
+        if use_ssl is not None:
+            os.environ['SSL_ENABLED'] = 'true' if use_ssl else 'false'
+        if skip_verify is not None:
+            os.environ['SSL_SKIP_VERIFY'] = 'true' if skip_verify else 'false'
 
-    client = CoreHubClient(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
-    set_core_hub_client(client)
-    reset_refreshed_token()
-    _COREHUB_CONFIG_KEY = key
+        client = CoreHubClient(base_url, use_ssl=use_ssl, skip_verify=skip_verify)
+        set_core_hub_client(client)
+        reset_refreshed_token()
+        _COREHUB_CONFIG_KEY = key
     # Hub endpoint change invalidates any cached pipeline configs.
     reset_pipeline_config_cache()
     return client
@@ -445,8 +534,11 @@ def reset_refreshed_token() -> None:
 
 
 def current_core_hub_token(fallback: Optional[str] = None) -> Optional[str]:
-    """Bearer token to use: last successful mid-run refresh, else ``fallback``."""
-    return _refreshed_token if _refreshed_token is not None else fallback
+    """Bearer token to use: last successful mid-run refresh (of the job in this context, see core_hub_job), else
+    ``fallback``."""
+    job = _CORE_HUB_JOB.get()
+    refreshed = job.refreshed_token if job is not None else _refreshed_token
+    return refreshed if refreshed is not None else fallback
 
 
 def _http_status_of(error) -> Optional[int]:
@@ -477,6 +569,9 @@ def _try_refresh_token() -> Optional[str]:
     that refresh finishes, then reuse ``_refreshed_token`` instead of logging in again.
     """
     global _refreshed_token, _token_refresh_in_progress
+    job = _CORE_HUB_JOB.get()
+    if job is not None:
+        return _refresh_job_token(job)
     fn = _token_refresh_fn
     if fn is None:
         return None
@@ -502,6 +597,22 @@ def _try_refresh_token() -> Optional[str]:
         _token_refresh_in_progress = False
         _token_refresh_cond.notify_all()
         return new_token if new_token else _refreshed_token
+
+
+def _refresh_job_token(job: _CoreHubJob) -> Optional[str]:
+    """The 401 re-login of a job (see core_hub_job): the one of the session that started it, through the job's own
+    client, for the job only. A job runs in one thread, so there is nobody to share the re-login with."""
+    if job.refresh is None:
+        return None
+    try:
+        new_token = job.refresh()
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("Core Hub token refresh after HTTP 401 failed: %s", type(exc).__name__)
+        new_token = None
+    if new_token:
+        job.refreshed_token = new_token
+        logger.warning("Core Hub token refreshed after HTTP 401; retrying the failed request once")
+    return new_token if new_token else job.refreshed_token
 
 
 def make_password_login_refresh(
@@ -564,7 +675,7 @@ def fetch_core_hub(path, method='GET', token=None, body=None, params=None, heade
     try:
         # Make the request
         start_time = time.time()
-        response = core_hub_client.request(
+        response = active_core_hub_client().request(
             path, method, effective_token, body, params, headers=headers,
             expected_error_statuses=expected_error_statuses,
         )
@@ -692,7 +803,7 @@ def reset_pipeline_config_cache():
 
 def get_pipeline_config(token, pipeline_id, *, include_secrets: bool = True, use_cache: bool = True):
     """Fetch pipeline config; optionally reuse a short TTL cache for discovery-heavy paths."""
-    base = getattr(core_hub_client, "base_url", CORE_HUB_URL)
+    base = getattr(active_core_hub_client(), "base_url", CORE_HUB_URL)
     cache_key = (base, str(pipeline_id), bool(include_secrets))
     now = time.monotonic()
     if use_cache:
@@ -756,7 +867,7 @@ def corehub_version(token, fetch=None):
     caller keeps going through its own client. None when the version cannot be read.
     """
     fetch = fetch or fetch_core_hub
-    key = (getattr(core_hub_client, "base_url", CORE_HUB_URL), fetch)
+    key = (getattr(active_core_hub_client(), "base_url", CORE_HUB_URL), fetch)
     if key not in _COREHUB_VERSION_BY_URL:
         try:
             version = fetch("/version", token=token)

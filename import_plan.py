@@ -61,6 +61,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import import_options
+from utils.storage_key import STORAGE_KEY_ENV
 
 PLAN_VERSION = 1
 GLOBALS = ("notifications", "users", "accessPolicies")
@@ -185,8 +186,18 @@ def _pipeline_agents(raw: Mapping[str, Any], where: str) -> Dict[str, Dict[str, 
         password_ref = entry.get("passwordRef")
         if password_ref is not None and not _PASSWORD_REF.match(str(password_ref)):
             raise PlanError(f"{where}.agents.{ref}.passwordRef must be \"env:NAME\"")
+        if password_ref is not None:
+            _refuse_reserved_env(_PASSWORD_REF.match(str(password_ref)).group(1), f"{where}.agents.{ref}.passwordRef")
         agents[str(ref)] = {k: v for k, v in entry.items() if v not in (None, "")}
     return agents
+
+
+def _refuse_reserved_env(name: str, where: str) -> None:
+    """PlanError for a passwordRef naming the variable of the Core Hub storage key: never an agent password, or anyone
+    signed in to the Automator could send the key to a host of their choice (as agent_overrides refuses it)."""
+    if name.upper() == STORAGE_KEY_ENV:
+        raise PlanError(f"{where} names {name}, which holds the Core Hub storage key, never an agent password: name "
+                        "the variable that holds the agent's password")
 
 
 def _entity_overrides(entities: Mapping[str, Any], where: str) -> Dict[str, Dict[str, str]]:
@@ -1081,9 +1092,10 @@ def draft(index: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 # A secret ``key: value`` / ``key=value`` pair of a log line: the key, then the first value form that matches
 # right after it (a double-quoted string, a single-quoted string, else a bare token). Kept as small patterns
-# applied in sequence (see _redact_key_values) instead of one large alternation.
+# applied in sequence (see _redact_key_values) instead of one large alternation. ``storage_key`` / ``storageKey``:
+# the Core Hub storage key, which opens every sealed secret of a backup.
 _SECRET_KEY = re.compile(r"""(?ix)
-    ["']?\b(?:password|passwd|pwd|secret|agent_passwords)\b["']?\s*[:=]\s*""")
+    ["']?\b(?:password|passwd|pwd|secret|agent_passwords|storage_?key)\b["']?\s*[:=]\s*""")
 _SECRET_VALUE_FORMS = (
     re.compile(r'"(?:[^"\\]|\\.)*"'),
     re.compile(r"'(?:[^'\\]|\\.)*'"),

@@ -1,6 +1,7 @@
 // Customizable import of an Export All backup: Analyze -> Customize -> Preview -> Import selected.
 // Passwords typed here stay in this page's memory: they are sent with the preview / import request only,
-// never put in the plan JSON (Download plan) and never stored.
+// never put in the plan JSON (Download plan) and never stored. So is the Core Hub storage key the backup was sealed
+// with (read from its field for each request): it opens the sealed secrets of the backup.
 
 const PARTS = [
   ['udfs', 'UDFs'],
@@ -67,6 +68,8 @@ function renderPreview(preview, target) {
     `Globals: ${Object.entries(preview.globals).filter(([, v]) => v).map(([k]) => k).join(', ') || 'none'}`,
     `Total: ${preview.totals.pipelines} pipeline(s), ${preview.totals.entities} entities`,
   );
+  if (preview.sealedSecrets) lines.push(preview.sealedSecrets);
+  (preview.warnings || []).forEach((w) => lines.push(`WARNING: ${w}`));
   preview.errors.forEach((e) => lines.push(`PROBLEM: ${paraphrasePreviewError(e)}`));
   target.textContent = lines.join('\n');
 }
@@ -80,6 +83,11 @@ async function jsonOrThrow(res, fallback) {
 
 function paraphrasePreviewError(raw) {
   const text = String(raw || '');
+  // Secrets the backup does not hold, sealed ones that were not opened among them: the text names each field and
+  // what to do (the password fields below, the storage key above, or agents-config.yaml).
+  if (/not exported in the backup|sealed/i.test(text)) {
+    return text;
+  }
   if (/empty include|include.*empty|no entities/i.test(text)) {
     return 'No entities selected. Tick at least one table, or turn the pipeline off.';
   }
@@ -122,10 +130,14 @@ export function getCustomImportPasswords() {
 }
 
 
-export function initCustomImport({ fileInput, root, setMessage, log }) {
+export function initCustomImport({ fileInput, root, setMessage, log, storageKeyInput }) {
   if (!fileInput || !root) return;
   let session = null; // {uploadId, analysis}
   let passwords = {}; // {pipelineId: {agentTag: password}} in memory only
+  let invalidatePreview = null; // set while a backup is customized
+  // Sent with each request, never kept: a key changed after the preview needs a new preview.
+  const storageKey = () => storageKeyInput?.value || '';
+  storageKeyInput?.addEventListener('input', () => invalidatePreview?.());
 
   const analyzeBtn = document.getElementById('import-analyze-btn');
   const panel = el('div', { className: 'custom-import', hidden: true });
@@ -135,6 +147,7 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
     session = null;
     passwords = {};
     sharedPasswords = {};
+    invalidatePreview = null;
     panel.replaceChildren();
     panel.hidden = true;
   }
@@ -257,9 +270,16 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
       const pwdCaption = el('span', { className: 'custom-import-password-caption' },
         badge ? badge.cloneNode(true) : null,
         ` Password (${agent.password}; leave empty to keep)`);
+      // Secrets other than the password the backup does not hold: the import refuses the pipeline until they are
+      // given, and the analysis says how and why.
+      const masked = agent.maskedSecrets?.length
+        ? el('p', { className: 'message error' },
+          `Not in the backup: ${agent.maskedSecrets.join(', ')}. ${agent.maskedSecretsNote || ''}`)
+        : null;
       return el('div', { className: 'custom-import-agent', dataset: { agent: ref } },
         el('div', { className: 'custom-import-agent-title' },
           badge, el('strong', {}, `${agent.agentType} agent ${ref}`)),
+        masked,
         ['host', 'port', 'database', 'username'].map((field) => el('label', {}, field,
           el('input', { type: 'text', value: agent[field] ?? '', dataset: { field } }))),
         el('label', { className: 'custom-import-password-label' }, pwdCaption,
@@ -324,13 +344,18 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
       setStep(1);
       refreshChip();
     };
+    invalidatePreview = invalidate;
     const actionBar = el('div', { className: 'custom-import-actions sticky-action-bar' },
       summaryChip, previewBtn, importBtn, downloadBtn);
     panel.replaceChildren(
       stepper,
       el('h3', {}, 'Customize the import'),
       el('p', { className: 'hint-text' },
-        'Enter SOURCE and TARGET passwords when the backup shows masked values, then Preview before Import selected.'),
+        'Enter SOURCE and TARGET passwords when the backup shows masked values, then Preview before Import selected. '
+        + 'Sealed secrets open with the Core Hub storage key the backup was sealed with, entered above: the key typed '
+        + 'for its export, else that of the Core Hub that exported it.'),
+      analysis.sealedSecrets ? el('p', { className: 'message' }, analysis.sealedSecrets) : null,
+      analysis.warnings?.length ? el('p', { className: 'message warning' }, analysis.warnings.join('\n')) : null,
       el('fieldset', { className: 'fieldset' }, el('legend', {}, 'Global settings'),
         GLOBALS.map(([key, label]) => el('label', { className: 'checkbox' },
           el('input', { type: 'checkbox', checked: true, disabled: !analysis.globals[key], dataset: { global: key } }),
@@ -361,7 +386,9 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
         const res = await fetch('/api/import/preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uploadId: session.uploadId, plan, agent_passwords: collectPasswords() }),
+          body: JSON.stringify({
+            uploadId: session.uploadId, plan, agent_passwords: collectPasswords(), storageKey: storageKey() || null,
+          }),
         });
         const preview = await jsonOrThrow(res, 'Preview failed');
         if (!gate.accept(ticket, planKey(), preview.ok)) return; // stale: the plan changed meanwhile
@@ -385,6 +412,7 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
       form.append('uploadId', session.uploadId);
       form.append('plan', JSON.stringify(buildPlan()));
       form.append('agent_passwords', JSON.stringify(collectPasswords()));
+      if (storageKey()) form.append('storageKey', storageKey());
       importBtn.disabled = true;
       setStep(3);
       setMessage('Importing the selected pipelines…');
@@ -392,8 +420,13 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
       try {
         const res = await fetch('/api/import/all', { method: 'POST', body: form });
         const result = await jsonOrThrow(res, 'Import failed');
+        const warnings = result.warnings || [];
         (result.logs || []).forEach((line) => log('Config', line));
-        setMessage(result.message || 'Import finished', result.success === false ? 'error' : 'success');
+        warnings.forEach((line) => log('Config', line, 'warning'));
+        let kind = 'success';
+        if (result.success === false) kind = 'error';
+        else if (warnings.length) kind = 'warning';
+        setMessage([result.message || 'Import finished', ...warnings].join('\n'), kind);
         log('Config', result.message || 'Customized import finished');
         if (res.status !== 409) reset(); // the stored upload is deleted after the import
       } catch (err) {
@@ -423,6 +456,7 @@ export function initCustomImport({ fileInput, root, setMessage, log }) {
       try {
         const form = new FormData();
         form.append('file', file);
+        if (storageKey()) form.append('storageKey', storageKey());
         const res = await fetch('/api/import/analyze', { method: 'POST', body: form });
         const analysis = await jsonOrThrow(res, 'Analysis failed');
         session = { uploadId: analysis.uploadId, analysis };
