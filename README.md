@@ -1744,11 +1744,8 @@ For support and bug reports, please create an issue in the GitLab repository.
 
 ## Contributing
 
-1. Fork the repository
-2. Create your feature branch
-3. Commit your changes
-4. Push to the branch
-5. Create a new Merge Request
+How code is written, tested, reviewed and released here (conventions, coding and review rules, the CI gates, the
+merge request, the release tags and their release notes) is in [`AGENTS.md`](AGENTS.md).
 
 ## DBMoto Metadata Conversion
 
@@ -1806,13 +1803,10 @@ The resulting binary will be available at:
 
 ### GitLab CI automation
 
-Pushing a tag named `automator-<version>` (for example, `automator-1.0.0`) triggers the `automator_build` job in `.gitlab-ci.yml`. The job:
-
-1. Installs dependencies and PyInstaller
-2. Builds the executable using `automator.spec`
-3. Publishes the artifact under `.automator-build/dist/`
-
-Artifacts are named `gluesync-automator-<tag>` and retained for two weeks.
+Pushing a tag named `automator-<version>` (for example, `automator-1.4.36`) builds `gluesync-automator-linux`
+(`automator-linux.spec`) and `gluesync-automator-windows.exe` (`automator-windows.spec`), signs and smoke-tests the
+Windows exe, publishes both to the molo17.com downloads and updates the Automator version in the agent catalog. The jobs
+and the release steps are described in [`AGENTS.md`](AGENTS.md) ("Quality gates", "Releases").
 
 ### Usage
 
@@ -1904,7 +1898,10 @@ git push origin dbmoto-1.0.0
 
 This triggers:
 
-1. **Lambda function** deployment to AWS
+1. **Lambda function** deployment to AWS (`deploy_lambda`)
+2. **Azure mirror** deployment (`deploy:azure`, see [`dbmoto-converter/azure/README.md`](dbmoto-converter/azure/README.md))
+
+The release steps, including the release notes, are in [`AGENTS.md`](AGENTS.md) ("Releases").
 
 The converter page is part of the MOLO17 website (molo17-com repository, `/syniti-replicate-metadata-converter/`), which calls the Lambda API at `https://dbmoto-converter.labs.molo17.com/convert`: a converter release needs no website change unless the API changes.
 
