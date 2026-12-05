@@ -179,7 +179,7 @@ These rules apply to every review, human or AI, of the merge request and of the 
 ## Opening a merge request
 
 **Every merge request is opened the same way**: a Conventional Commits title, target `main` (a merge request stacked on
-another targets that branch and says so, as !106 did on !95), the author as assignee, and an English description with:
+another targets that branch and says so, as !106 did on !95), the author as assignee, `daniele.angeli` as reviewer, and an English description with:
 what changes, why (the kit, job or ticket where it was seen), how it was tested (the CI unit shards as
 `scripts/ci/run_unit_shard.py` runs them and their count, the PyInstaller check, and a lab Core Hub or demo-kit run when the
 change talks to Core Hub), the Core Hub versions it needs or still supports, the setting and its default for a new
