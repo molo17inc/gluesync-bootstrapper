@@ -297,28 +297,42 @@ def _build_entry(
     }
 
 
+def _table_conflict_detection(table_cfg: Dict[str, Any], schema_target_cp: Dict[str, Any]) -> Any:
+    """Return the table-level conflictDetection, falling back to the schema-level one."""
+    table_target_cp = (table_cfg.get("customProperties") or {}).get("target") or {}
+    if KEY in table_target_cp:
+        return table_target_cp.get(KEY)
+    return schema_target_cp.get(KEY)
+
+
+def _entries_for_schema(
+    src_schema: str,
+    schema_cfg: Dict[str, Any],
+    remap: Any,
+) -> List[Dict[str, Any]]:
+    """Return the active-conflictDetection entries of one YAML schema block."""
+    custom_tables = (schema_cfg.get("tables") or {}).get("custom") or {}
+    if not isinstance(custom_tables, dict):
+        return []
+    tgt_schema = str(schema_cfg.get("target") or src_schema)
+    schema_target_cp = (schema_cfg.get("customProperties") or {}).get("target") or {}
+    entries: List[Dict[str, Any]] = []
+    for table_key, table_cfg in custom_tables.items():
+        if not isinstance(table_cfg, dict):
+            continue
+        raw_cd = _table_conflict_detection(table_cfg, schema_target_cp)
+        if is_active(raw_cd):
+            entries.append(
+                _build_entry((src_schema, tgt_schema), str(table_key), table_cfg, raw_cd, remap)
+            )
+    return entries
+
+
 def extract_from_yaml(config: Any, remap: Any = None) -> List[Dict[str, Any]]:
     """Return every table entry in config that declares an active conflictDetection."""
     entries: List[Dict[str, Any]] = []
     for src_schema, schema_cfg in _iter_yaml_schemas(config):
-        tgt_schema = str(schema_cfg.get("target") or src_schema)
-        schema_target_cp = (schema_cfg.get("customProperties") or {}).get("target") or {}
-        custom_tables = (schema_cfg.get("tables") or {}).get("custom") or {}
-        if not isinstance(custom_tables, dict):
-            continue
-        for table_key, table_cfg in custom_tables.items():
-            if not isinstance(table_cfg, dict):
-                continue
-            table_target_cp = (table_cfg.get("customProperties") or {}).get("target") or {}
-            raw_cd = (
-                table_target_cp.get(KEY)
-                if KEY in table_target_cp
-                else schema_target_cp.get(KEY)
-            )
-            if is_active(raw_cd):
-                entries.append(
-                    _build_entry((src_schema, tgt_schema), str(table_key), table_cfg, raw_cd, remap)
-                )
+        entries.extend(_entries_for_schema(src_schema, schema_cfg, remap))
     return entries
 
 
@@ -373,26 +387,40 @@ def _match_entity(
     return None
 
 
-def _error_detail(exc: BaseException) -> str:
+def _error_payload(exc: BaseException) -> Optional[Dict[str, Any]]:
+    """Return the JSON object body of the HTTP response attached to exc, if any."""
     response = getattr(exc.__cause__, "response", None) or getattr(exc, "response", None)
+    if response is None:
+        return None
     try:
-        payload = response.json() if response is not None else None
+        payload = response.json()
     except ValueError:
-        payload = None
-    if isinstance(payload, dict):
-        msg = payload.get("message") or payload.get("error")
-        findings = payload.get("findings")
-        if isinstance(findings, list) and findings:
-            f_msgs = [
-                str(f.get("message"))
-                for f in findings
-                if isinstance(f, dict) and f.get("message")
-            ]
-            if f_msgs:
-                joined = "; ".join(f_msgs)
-                return f"{msg}: {joined}" if msg else joined
-        if msg:
-            return str(msg)
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _finding_messages(findings: Any) -> List[str]:
+    """Return the non-empty message of each finding dict in a Core Hub findings list."""
+    if not isinstance(findings, list):
+        return []
+    return [
+        str(f.get("message"))
+        for f in findings
+        if isinstance(f, dict) and f.get("message")
+    ]
+
+
+def _error_detail(exc: BaseException) -> str:
+    payload = _error_payload(exc)
+    if payload is None:
+        return str(exc)
+    msg = payload.get("message") or payload.get("error")
+    f_msgs = _finding_messages(payload.get("findings"))
+    if f_msgs:
+        joined = "; ".join(f_msgs)
+        return f"{msg}: {joined}" if msg else joined
+    if msg:
+        return str(msg)
     return str(exc)
 
 
