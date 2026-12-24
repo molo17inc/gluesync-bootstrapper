@@ -632,20 +632,24 @@ def _drop_audit_volatile(document: Any) -> Any:
 
 
 def comparable_conflict_detection(value: Any) -> Any:
-    """A conflictDetection block with cross-pipeline reverseEntity IDs dropped (compared by entityName)."""
+    """A conflictDetection block without ``reverseEntity``.
+
+    The round trip restores a single pipeline through ``main.py`` (CLI import). That path
+    intentionally strips the backup's ``reverseEntity`` (``conflict_detection.apply_for_immediate_import``)
+    because cross-pipeline ``reverseEntity`` remapping needs the Automator multi-pipeline archive
+    restore (Phase 2). The restored side therefore never carries the explicit pairing the original
+    export wrote, so ``reverseEntity`` is left out of the comparison. ``mode``, ``granularity``,
+    ``gluesyncOwnedColumns``, ``columnGroups`` and ``conflictRateThresholdPercent`` are still compared.
+    """
     if not isinstance(value, dict):
         return value
     cleaned = dict(value)
-    rev = cleaned.get("reverseEntity")
-    if isinstance(rev, dict):
-        cleaned["reverseEntity"] = {
-            k: v for k, v in rev.items() if k not in ("pipelineId", "entityId")
-        }
+    cleaned.pop("reverseEntity", None)
     return cleaned
 
 
 def _drop_conflict_detection_volatile(node: Any) -> Any:
-    """Replace cross-pipeline reverseEntity IDs anywhere inside an entity or YAML tree."""
+    """Drop reverseEntity from every conflictDetection block inside an entity or YAML tree."""
     if isinstance(node, dict):
         out = {}
         for k, v in node.items():
@@ -657,20 +661,6 @@ def _drop_conflict_detection_volatile(node: Any) -> Any:
     if isinstance(node, list):
         return [_drop_conflict_detection_volatile(item) for item in node]
     return node
-
-
-def _export_reverse_entity_names(export_text: Any) -> Dict[str, str]:
-    """Map entityName -> reverseEntity.entityName from an exported YAML document."""
-    if not isinstance(export_text, str) or not export_text.strip():
-        return {}
-    doc = yaml.safe_load(strip_export_header(export_text)) or {}
-    out: Dict[str, str] = {}
-    for entry in conflict_detection.extract_from_yaml(doc):
-        ename = entry.get("entity_name")
-        rev = (entry.get("conflict_detection") or {}).get("reverseEntity")
-        if ename and isinstance(rev, dict) and rev.get("entityName"):
-            out[str(ename)] = str(rev["entityName"])
-    return out
 
 
 def _target_conflict_detection(entity: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -685,16 +675,12 @@ def _target_conflict_detection(entity: Dict[str, Any]) -> Optional[Dict[str, Any
 
 def _extract_side_conflict_detection(side: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Map entityName -> comparable active conflictDetection for one side of a round trip."""
-    export_rev_names = _export_reverse_entity_names(side.get("export"))
     result: Dict[str, Dict[str, Any]] = {}
     for name, entity in key_by_name(side.get("entities") or [], "entityName").items():
         raw_cd = _target_conflict_detection(entity)
         if raw_cd is None:
             continue
-        comp = comparable_conflict_detection(raw_cd)
-        if isinstance(comp.get("reverseEntity"), dict) and name in export_rev_names:
-            comp["reverseEntity"].setdefault("entityName", export_rev_names[name])
-        result[name] = comp
+        result[name] = comparable_conflict_detection(raw_cd)
     return result
 
 

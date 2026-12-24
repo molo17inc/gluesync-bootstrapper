@@ -212,6 +212,49 @@ class TestConflictDetectionImport(unittest.TestCase):
                 ent_deferred = cae._chain_target_entity(cb, "SCH.CHAIN_ENT", [], last_table_data)
             self.assertNotIn("conflictDetection", ent_deferred["entityType"])
 
+    def test_stripped_reverse_entity_warning_reaches_import_report(self):
+        cd_cfg = {
+            "mode": "BEFORE_IMAGE",
+            "reverseEntity": {"pipelineId": "p-ba", "entityId": "e-ba", "sameDataConfirmed": True},
+        }
+        custom_cfg = {"customProperties": {"target": {"conflictDetection": dict(cd_cfg)}}}
+        run = SimpleNamespace(schema=SimpleNamespace(global_source_custom_properties={}, global_target_custom_properties={}))
+        props = cae._table_properties(run, custom_cfg, "ITEMS")
+        options = import_options.ImportOptions()
+        with import_options.use(options):
+            with patch.object(cd.logger, "warning") as warn_mock:
+                target_et = cae._target_entity_type(props.target, None, None, props.udf_config, props.conflict_detection_cfg)
+                cae._target_entity_type(props.target, None, None, props.udf_config, props.conflict_detection_cfg)
+        self.assertNotIn("reverseEntity", target_et["conflictDetection"])
+        self.assertTrue(warn_mock.called)
+        self.assertEqual(len(options.report.warnings), 1)
+        self.assertIn("stripping reverseEntity (p-ba/e-ba)", options.report.warnings[0])
+        self.assertIn(options.report.warnings[0], options.report.render())
+
+        cb = SimpleNamespace(
+            run=SimpleNamespace(grouped=False, ctx=SimpleNamespace(target_agent_id="tgt-1")),
+            mt_entries=[],
+            target_tables_properties={},
+            target_tables=[],
+            target_columns=[],
+            mt_field_functions=None,
+        )
+        last_table_data = {"customProperties": {"target": {"conflictDetection": dict(cd_cfg)}}}
+        mt_options = import_options.ImportOptions()
+        with patch.object(cae, "_legacy_chain_matrix", return_value=[]):
+            with import_options.use(mt_options):
+                ent = cae._chain_target_entity(cb, "SCH.CHAIN_ENT", [], last_table_data)
+        self.assertNotIn("reverseEntity", ent["entityType"]["conflictDetection"])
+        self.assertEqual(len(mt_options.report.warnings), 1)
+        self.assertIn("on 'SCH.CHAIN_ENT'", mt_options.report.warnings[0])
+
+    def test_apply_for_immediate_import_without_reverse_entity_adds_no_report_warning(self):
+        warnings = []
+        target_et = {}
+        cd.apply_for_immediate_import(target_et, {"mode": "BEFORE_IMAGE"}, warnings=warnings)
+        self.assertEqual(target_et["conflictDetection"], {"mode": "BEFORE_IMAGE"})
+        self.assertEqual(warnings, [])
+
     def test_normalize_for_hub_uppercases_mode(self):
         self.assertEqual(
             cd.normalize_for_hub({"mode": " before_image "}),

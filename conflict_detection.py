@@ -210,20 +210,26 @@ def apply_for_immediate_import(
     target_entity_type: Dict[str, Any],
     value: Any,
     entity_label: str = "",
+    warnings: Optional[List[str]] = None,
 ) -> None:
-    """Apply conflictDetection on single-pipeline/CLI import, stripping stale reverseEntity."""
+    """Apply conflictDetection on single-pipeline/CLI import, stripping stale reverseEntity.
+
+    The stripped-reverseEntity warning is logged and, when ``warnings`` is given (the import
+    report warnings), appended there too so it shows up in the import report.
+    """
     if not is_active(value):
         return
     rev = value.get("reverseEntity")
     if isinstance(rev, dict) and (rev.get("pipelineId") or rev.get("entityId")):
         who = f" on '{entity_label}'" if entity_label else ""
-        logger.warning(
-            "Single-pipeline import%s: stripping reverseEntity (%s/%s) from conflictDetection; "
-            "cross-pipeline reverseEntity remapping requires Automator archive restore",
-            who,
-            rev.get("pipelineId") or "?",
-            rev.get("entityId") or "?",
+        message = (
+            f"Single-pipeline import{who}: stripping reverseEntity ("
+            f"{rev.get('pipelineId') or '?'}/{rev.get('entityId') or '?'}) from conflictDetection; "
+            "cross-pipeline reverseEntity remapping requires Automator archive restore"
         )
+        logger.warning(message)
+        if warnings is not None and message not in warnings:
+            warnings.append(message)
     normalized = normalize_for_hub(value, strip_reverse_entity=True)
     if normalized is not None:
         target_entity_type[KEY] = normalized

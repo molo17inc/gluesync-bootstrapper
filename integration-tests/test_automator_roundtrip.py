@@ -677,7 +677,7 @@ class RestoreExportTests(unittest.TestCase):
 
 
 class TestConflictDetectionRoundTrip(unittest.TestCase):
-    def _side(self, rev_pid, rev_eid, rev_name, mode="BEFORE_IMAGE"):
+    def _side(self, rev_pid, rev_eid, rev_name, mode="BEFORE_IMAGE", with_reverse=True, extra_cd=None):
         ent = {
             "entityId": "e-1",
             "entityName": "SCH_A.ITEMS",
@@ -688,14 +688,11 @@ class TestConflictDetectionRoundTrip(unittest.TestCase):
                     "type": "SingleTable",
                     "entityType": {
                         "type": "Target",
-                        "conflictDetection": {
-                            "mode": mode,
-                            "reverseEntity": {
-                                "pipelineId": rev_pid,
-                                "entityId": rev_eid,
-                                "sameDataConfirmed": True,
-                            },
-                        },
+                        "conflictDetection": self._cd(
+                            mode, extra_cd,
+                            {"pipelineId": rev_pid, "entityId": rev_eid, "sameDataConfirmed": True}
+                            if with_reverse else None,
+                        ),
                     },
                 },
             ],
@@ -710,15 +707,15 @@ class TestConflictDetectionRoundTrip(unittest.TestCase):
                             "entityName": "SCH_A.ITEMS",
                             "customProperties": {
                                 "target": {
-                                    "conflictDetection": {
-                                        "mode": mode,
-                                        "reverseEntity": {
+                                    "conflictDetection": self._cd(
+                                        mode, extra_cd,
+                                        {
                                             "pipelineId": rev_pid,
                                             "entityId": rev_eid,
                                             "sameDataConfirmed": True,
                                             "entityName": rev_name,
-                                        },
-                                    }
+                                        } if with_reverse else None,
+                                    )
                                 }
                             },
                         }
@@ -740,6 +737,14 @@ class TestConflictDetectionRoundTrip(unittest.TestCase):
             "idMap": rt.build_id_map("p-1", agents, [ent], []),
         }
 
+    @staticmethod
+    def _cd(mode, extra_cd, reverse):
+        cd = {"mode": mode}
+        cd.update(extra_cd or {})
+        if reverse is not None:
+            cd["reverseEntity"] = reverse
+        return cd
+
     def test_conflict_detection_matches_across_different_reverse_ids(self):
         orig = self._side("old-rev-pid", "old-rev-eid", "SCH_B.ITEMS")
         rest = self._side("new-rev-pid", "new-rev-eid", "SCH_B.ITEMS")
@@ -750,9 +755,43 @@ class TestConflictDetectionRoundTrip(unittest.TestCase):
 
     def test_conflict_detection_mismatch_fails(self):
         orig = self._side("old-rev-pid", "old-rev-eid", "SCH_B.ITEMS", mode="BEFORE_IMAGE")
-        rest = self._side("new-rev-pid", "new-rev-eid", "SCH_B.OTHER", mode="BEFORE_IMAGE")
+        rest = self._side("new-rev-pid", "new-rev-eid", "SCH_B.ITEMS", mode="TIMESTAMP")
         cd_check = rt.check_conflict_detection(orig, rest)
         self.assertFalse(cd_check.passed)
+
+    def test_cli_restore_without_reverse_entity_matches_explicit_pairing(self):
+        """CLI single-pipeline restore strips reverseEntity: the checks must still pass."""
+        extra = {
+            "granularity": "COLUMN",
+            "gluesyncOwnedColumns": ["GS_TS"],
+            "columnGroups": [["ADDR", "ZIP"]],
+            "conflictRateThresholdPercent": 35,
+        }
+        orig = self._side("old-rev-pid", "old-rev-eid", "SCH_B.ITEMS", extra_cd=extra)
+        rest = self._side(None, None, None, with_reverse=False, extra_cd=extra)
+        self.assertTrue(rt.check_entities(orig, rest).passed)
+        self.assertTrue(rt.check_export_stable(orig, rest).passed)
+        cd_check = rt.check_conflict_detection(orig, rest)
+        self.assertTrue(cd_check.passed, cd_check.diff)
+
+    def test_cli_restore_without_reverse_entity_still_detects_other_field_mismatch(self):
+        orig = self._side(
+            "old-rev-pid", "old-rev-eid", "SCH_B.ITEMS",
+            extra_cd={"granularity": "COLUMN", "conflictRateThresholdPercent": 35},
+        )
+        for changed in (
+            {"granularity": "ROW", "conflictRateThresholdPercent": 35},
+            {"granularity": "COLUMN", "conflictRateThresholdPercent": 50},
+            {"granularity": "COLUMN", "conflictRateThresholdPercent": 35, "gluesyncOwnedColumns": ["GS_OTHER"]},
+            {"granularity": "COLUMN", "conflictRateThresholdPercent": 35, "columnGroups": [["CITY"]]},
+        ):
+            with self.subTest(changed=changed):
+                rest = self._side(None, None, None, with_reverse=False, extra_cd=changed)
+                self.assertFalse(rt.check_conflict_detection(orig, rest).passed)
+                self.assertFalse(rt.check_entities(orig, rest).passed)
+                self.assertFalse(rt.check_export_stable(orig, rest).passed)
+        rest = self._side(None, None, None, with_reverse=False, mode="TIMESTAMP")
+        self.assertFalse(rt.check_conflict_detection(orig, rest).passed)
 
 
 if __name__ == "__main__":

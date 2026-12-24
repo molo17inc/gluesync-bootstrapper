@@ -3295,7 +3295,8 @@ def _target_entity_type(target_custom_properties, processed_filters, processed_s
         # Also add mappingFunctionInfo for the first UDF
         target_entity_type["mappingFunctionInfo"] = udf_config[0]
     if not import_options.current().defer_conflict_detection:
-        conflict_detection.apply_for_immediate_import(target_entity_type, conflict_detection_cfg)
+        conflict_detection.apply_for_immediate_import(
+            target_entity_type, conflict_detection_cfg, warnings=import_options.current().report.warnings)
     return target_entity_type
 
 
@@ -4549,6 +4550,7 @@ def _chain_target_entity(cb, entity_name, tables_list, last_table_data):
             target_entity["entityType"],
             mt_target_props.get(conflict_detection.KEY),
             entity_name,
+            warnings=import_options.current().report.warnings,
         )
     return target_entity
 
