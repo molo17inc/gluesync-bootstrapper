@@ -200,7 +200,7 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
         state_store = {pid: list(ents) for pid, ents in initial_entities_by_pid.items()}
         put_calls = []
 
-        def fake_fetch(path, method='GET', token=None, data=None, **_kwargs):
+        def fake_fetch(path, method='GET', token=None, body=None):
             parts = path.strip('/').split('/')
             if method == 'GET' and len(parts) == 3 and parts[0] == 'pipelines' and parts[2] == 'entities':
                 pid = parts[1]
@@ -209,7 +209,7 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                 return {'entities': state_store[pid]}
             if method == 'PUT' and len(parts) == 4 and parts[0] == 'pipelines' and parts[2] == 'config' and parts[3] == 'entities':
                 pid = parts[1]
-                entities = (data or {}).get('entities') or []
+                entities = (body or {}).get('entities') or []
                 # Enforce Core Hub R8: if any entity has active conflictDetection, a reverse pipeline must exist
                 for ent in entities:
                     for ae in ent.get('agentEntities') or []:
@@ -448,7 +448,7 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                 "tables": {"custom": {"ITEMS": {"name": "items_ab", "customProperties": {"target": {"conflictDetection": {"mode": "BEFORE_IMAGE"}}}}}},
             }
         })
-        def old_hub_fetch(path, method="GET", **_kwargs):
+        def old_hub_fetch(path, method="GET", token=None, body=None):
             if method == "GET":
                 return {"entities": [_make_entity("new-e-ab", "items_ab", "SCH_A", "ITEMS", "SCH_B", "ITEMS")]}
             raise _http_runtime_error(400, {"message": "Unknown property conflictDetection"})
@@ -457,6 +457,58 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
         self.assertEqual(notes, [])
         self.assertEqual(len(warnings), 1)
         self.assertIn("Unknown property conflictDetection", warnings[0])
+
+
+
+
+    def test_phase2_restore_unwraps_corehub_entity_envelope(self):
+        """Real Core Hub GET /pipelines/{id}/entities wraps each item in {'entity': {...}}."""
+        yaml_a = yaml.safe_dump({
+            "s_a": {
+                "target": "s_b",
+                "tables": {
+                    "whitelist": ["orders"],
+                    "custom": {
+                        "orders": {
+                            "name": "orders_ab",
+                            "customProperties": {
+                                "target": {
+                                    "conflictDetection": {"mode": "BEFORE_IMAGE"},
+                                }
+                            },
+                        }
+                    },
+                },
+            }
+        })
+        ent_a = {
+            "entityId": "ent-new-a",
+            "entityName": "orders_ab",
+            "agentEntities": [
+                {"entityType": {"type": "Source", "schemaName": "s_a", "tableName": "orders"}},
+                {"entityType": {"type": "Target", "schemaName": "s_b", "tableName": "orders"}},
+            ],
+        }
+        put_payloads = []
+
+        def wrapped_fetch(path, method="GET", token=None, body=None):
+            if method == "GET" and path == "/pipelines/new-a/entities":
+                return [{"entity": ent_a, "status": "IDLE"}]
+            if method == "PUT" and path == "/pipelines/new-a/config/entities":
+                put_payloads.append(body)
+                return {"ok": True}
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        notes, warnings = cd.restore_for_pipelines(
+            "tok",
+            [("a.yaml", "old-a", {"pipelineId": "new-a", "pipelineName": "a"}, yaml_a, None)],
+            fetch=wrapped_fetch,
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(len(put_payloads), 1)
+        saved_target = put_payloads[0]["entities"][0]["agentEntities"][1]["entityType"]
+        self.assertEqual(saved_target["conflictDetection"], {"mode": "BEFORE_IMAGE"})
 
 
 if __name__ == "__main__":

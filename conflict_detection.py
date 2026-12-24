@@ -201,11 +201,18 @@ def normalize_for_hub(value: Any) -> Optional[Dict[str, Any]]:
 
 
 def _unwrap_entities(response: Any) -> List[Dict[str, Any]]:
+    raw_items: List[Any] = []
     if isinstance(response, list):
-        return [e for e in response if isinstance(e, dict)]
-    if isinstance(response, dict) and isinstance(response.get("entities"), list):
-        return [e for e in response["entities"] if isinstance(e, dict)]
-    return []
+        raw_items = response
+    elif isinstance(response, dict) and isinstance(response.get("entities"), list):
+        raw_items = response["entities"]
+    unwrapped: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        inner = item.get("entity")
+        unwrapped.append(inner if isinstance(inner, dict) else item)
+    return unwrapped
 
 
 def make_reverse_entity_name_resolver(
@@ -575,7 +582,7 @@ def restore_for_pipelines(
                 f"/pipelines/{new_pid}/config/entities",
                 method="PUT",
                 token=ctx.token,
-                data={"entities": to_save},
+                body={"entities": to_save},
             )
             notes.append(f"{label}: conflict detection restored on {len(to_save)} entity(ies)")
         except Exception as exc:  # pylint: disable=broad-except
