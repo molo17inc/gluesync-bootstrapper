@@ -676,5 +676,84 @@ class RestoreExportTests(unittest.TestCase):
             ("c0ffee00", ""))
 
 
+class TestConflictDetectionRoundTrip(unittest.TestCase):
+    def _side(self, rev_pid, rev_eid, rev_name, mode="BEFORE_IMAGE"):
+        ent = {
+            "entityId": "e-1",
+            "entityName": "SCH_A.ITEMS",
+            "agentEntities": [
+                {"agentId": "src-1", "type": "SingleTable", "customProperties": {}, "entityType": {"type": "Source"}},
+                {
+                    "agentId": "tgt-1",
+                    "type": "SingleTable",
+                    "entityType": {
+                        "type": "Target",
+                        "conflictDetection": {
+                            "mode": mode,
+                            "reverseEntity": {
+                                "pipelineId": rev_pid,
+                                "entityId": rev_eid,
+                                "sameDataConfirmed": True,
+                            },
+                        },
+                    },
+                },
+            ],
+        }
+        export_yaml = rt.yaml.safe_dump({
+            "SCH_A": {
+                "target": "SCH_B",
+                "tables": {
+                    "custom": {
+                        "ITEMS": {
+                            "name": "ITEMS",
+                            "entityName": "SCH_A.ITEMS",
+                            "customProperties": {
+                                "target": {
+                                    "conflictDetection": {
+                                        "mode": mode,
+                                        "reverseEntity": {
+                                            "pipelineId": rev_pid,
+                                            "entityId": rev_eid,
+                                            "sameDataConfirmed": True,
+                                            "entityName": rev_name,
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        })
+        agents = [
+            {"agentId": "src-1", "agentType": "SOURCE"},
+            {"agentId": "tgt-1", "agentType": "TARGET"},
+        ]
+        return {
+            "pipelineId": "p-1",
+            "agents": agents,
+            "entities": [ent],
+            "groups": [],
+            "schedules": [],
+            "export": export_yaml,
+            "idMap": rt.build_id_map("p-1", agents, [ent], []),
+        }
+
+    def test_conflict_detection_matches_across_different_reverse_ids(self):
+        orig = self._side("old-rev-pid", "old-rev-eid", "SCH_B.ITEMS")
+        rest = self._side("new-rev-pid", "new-rev-eid", "SCH_B.ITEMS")
+        self.assertTrue(rt.check_entities(orig, rest).passed)
+        self.assertTrue(rt.check_export_stable(orig, rest).passed)
+        cd_check = rt.check_conflict_detection(orig, rest)
+        self.assertTrue(cd_check.passed, cd_check.diff)
+
+    def test_conflict_detection_mismatch_fails(self):
+        orig = self._side("old-rev-pid", "old-rev-eid", "SCH_B.ITEMS", mode="BEFORE_IMAGE")
+        rest = self._side("new-rev-pid", "new-rev-eid", "SCH_B.OTHER", mode="BEFORE_IMAGE")
+        cd_check = rt.check_conflict_detection(orig, rest)
+        self.assertFalse(cd_check.passed)
+
+
 if __name__ == "__main__":
     unittest.main()

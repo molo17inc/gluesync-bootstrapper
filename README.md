@@ -1194,7 +1194,9 @@ customProperties:
       conflictRateThresholdPercent: 30     # optional (default 20)
 ```
 
-Because Core Hub refuses to save an entity with active `conflictDetection` before its reverse pipeline exists, multi-pipeline backup restores run in **two phases**: Phase 1 creates all pipelines and entities with `conflictDetection` deferred, and Phase 2 applies `conflictDetection` via `PUT /pipelines/{pipelineId}/config/entities` once every pipeline exists (remapping explicit `reverseEntity` pipeline and entity IDs when present). If only one half of a pair is imported or Core Hub rejects the policy, a clear warning is recorded without aborting the rest of the restore.
+Supported paths:
+- **Automator multi-pipeline archive restore (recommended for bidirectional pairs)**: runs in **two phases** because Core Hub refuses to save an entity with active `conflictDetection` before its reverse pipeline exists (rule R8). Phase 1 creates all pipelines and entities with `conflictDetection` deferred, and Phase 2 applies `conflictDetection` via `PUT /pipelines/{pipelineId}/config/entities` once every pipeline exists — remapping explicit `reverseEntity` pipeline and entity IDs (including `Remap` entity prefix/suffix) and respecting `onExistingEntity: skip`. If only one half of a pair is imported or Core Hub rejects the policy, a clear warning is recorded without aborting the rest of the restore.
+- **Single-pipeline / CLI import (`main.py`, `create_all_entities.py`)**: applies `conflictDetection` immediately on both `SingleTable` and `MultiTable` entities (requires the reverse pipeline to already exist on Core Hub for auto-inferred pairing). Any explicit `reverseEntity` IDs from an exported backup are stripped with a warning, since cross-pipeline ID remapping requires Automator multi-pipeline archive restore.
 
 Parameters:
 

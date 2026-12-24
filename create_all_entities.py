@@ -2338,7 +2338,7 @@ def get_allowed_operations(target_custom_properties):
     return default_ops
 
 _DEFAULT_GROUP = '_default'
-_ENTITIES_CONFIG_PATH = "/pipelines/{pipeline_id}/config/entities"
+_ENTITIES_CONFIG_PATH = conflict_detection.ENTITIES_CONFIG_PATH
 _ENTITIES_PATH = "/pipelines/{pipeline_id}/entities"
 _UNKNOWN_ENTITY = 'unknown'
 _SOURCE_ROLE = "source"
@@ -3295,9 +3295,7 @@ def _target_entity_type(target_custom_properties, processed_filters, processed_s
         # Also add mappingFunctionInfo for the first UDF
         target_entity_type["mappingFunctionInfo"] = udf_config[0]
     if not import_options.current().defer_conflict_detection:
-        normalized_cd = conflict_detection.normalize_for_hub(conflict_detection_cfg)
-        if normalized_cd is not None:
-            target_entity_type[conflict_detection.KEY] = normalized_cd
+        conflict_detection.apply_for_immediate_import(target_entity_type, conflict_detection_cfg)
     return target_entity_type
 
 
@@ -4546,6 +4544,12 @@ def _chain_target_entity(cb, entity_name, tables_list, last_table_data):
 
     if cb.mt_field_functions:
         target_entity["entityType"]["fieldFunctions"] = cb.mt_field_functions
+    if not import_options.current().defer_conflict_detection:
+        conflict_detection.apply_for_immediate_import(
+            target_entity["entityType"],
+            mt_target_props.get(conflict_detection.KEY),
+            entity_name,
+        )
     return target_entity
 
 

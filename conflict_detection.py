@@ -37,7 +37,7 @@ run in two phases:
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -51,6 +51,7 @@ MODE_NONE = "NONE"
 DEFAULT_GRANULARITY = "ROW"
 DEFAULT_RATE_THRESHOLD = 20
 _DEFAULT_STRATEGIES = frozenset({"DEFAULT", "UPSERT"})
+ENTITIES_CONFIG_PATH = "/pipelines/{pipeline_id}/config/entities"
 
 Fetch = Callable[..., Any]
 ReverseNameResolver = Callable[[str, str], Optional[str]]
@@ -106,7 +107,7 @@ def normalize_for_export(
     """Compact YAML representation of an active conflictDetection, or None when default."""
     if not is_active(value):
         return None
-    out: Dict[str, Any] = {"mode": str(value["mode"]).strip()}
+    out: Dict[str, Any] = {"mode": str(value["mode"]).strip().upper()}
 
     owned = value.get("gluesyncOwnedColumns")
     if isinstance(owned, list) and owned:
@@ -168,11 +169,15 @@ def lift_for_export(
             target_cp[STRATEGY_KEY] = strategy.strip()
 
 
-def normalize_for_hub(value: Any) -> Optional[Dict[str, Any]]:
+def normalize_for_hub(
+    value: Any,
+    *,
+    strip_reverse_entity: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Core Hub ConflictDetection payload dict, or None when absent/default (pre-2.3.4 safe)."""
     if not is_active(value):
         return None
-    out: Dict[str, Any] = {"mode": str(value["mode"]).strip()}
+    out: Dict[str, Any] = {"mode": str(value["mode"]).strip().upper()}
 
     owned = value.get("gluesyncOwnedColumns")
     if isinstance(owned, list) and owned:
@@ -191,13 +196,37 @@ def normalize_for_hub(value: Any) -> Optional[Dict[str, Any]]:
         out["conflictRateThresholdPercent"] = threshold
 
     rev = value.get("reverseEntity")
-    if isinstance(rev, dict) and rev.get("pipelineId") and rev.get("entityId"):
+    has_rev = isinstance(rev, dict) and rev.get("pipelineId") and rev.get("entityId")
+    if not strip_reverse_entity and has_rev:
         out["reverseEntity"] = {
             "pipelineId": str(rev["pipelineId"]),
             "entityId": str(rev["entityId"]),
             "sameDataConfirmed": bool(rev.get("sameDataConfirmed", False)),
         }
     return out
+
+
+def apply_for_immediate_import(
+    target_entity_type: Dict[str, Any],
+    value: Any,
+    entity_label: str = "",
+) -> None:
+    """Apply conflictDetection on single-pipeline/CLI import, stripping stale reverseEntity."""
+    if not is_active(value):
+        return
+    rev = value.get("reverseEntity")
+    if isinstance(rev, dict) and (rev.get("pipelineId") or rev.get("entityId")):
+        who = f" on '{entity_label}'" if entity_label else ""
+        logger.warning(
+            "Single-pipeline import%s: stripping reverseEntity (%s/%s) from conflictDetection; "
+            "cross-pipeline reverseEntity remapping requires Automator archive restore",
+            who,
+            rev.get("pipelineId") or "?",
+            rev.get("entityId") or "?",
+        )
+    normalized = normalize_for_hub(value, strip_reverse_entity=True)
+    if normalized is not None:
+        target_entity_type[KEY] = normalized
 
 
 def _unwrap_entities(response: Any) -> List[Dict[str, Any]]:
@@ -218,8 +247,13 @@ def _unwrap_entities(response: Any) -> List[Dict[str, Any]]:
 def make_reverse_entity_name_resolver(
     token: str,
     fetch: Optional[Fetch] = None,
+    warnings: Optional[List[str]] = None,
 ) -> ReverseNameResolver:
-    """Lazy, per-pipeline cached lookup of entityName by (pipelineId, entityId)."""
+    """Lazy, per-pipeline cached lookup of entityName by (pipelineId, entityId).
+
+    Failed GETs are logged as warnings and never cached so transient errors do not
+    poison subsequent lookups.
+    """
     fetch_fn = fetch or fetch_core_hub
     cache: Dict[str, Dict[str, str]] = {}
 
@@ -234,12 +268,11 @@ def make_reverse_entity_name_resolver(
                     if e.get("entityId") and e.get("entityName")
                 }
             except Exception as exc:  # pylint: disable=broad-except
-                logger.debug(
-                    "Could not resolve reverse entity name in pipeline %s: %s",
-                    pipeline_id,
-                    exc,
-                )
-                cache[pipeline_id] = {}
+                msg = f"Could not resolve reverse entity name in pipeline {pipeline_id}: {exc}"
+                logger.warning("%s", msg)
+                if warnings is not None:
+                    warnings.append(msg)
+                return None
         return cache[pipeline_id].get(entity_id)
 
     return _resolve
@@ -265,6 +298,13 @@ def _apply_remap_name(remap: Any, entity_name: Optional[str]) -> Optional[str]:
     return entity_name
 
 
+def _source_table_from_cfg(table_key: str, table_cfg: Dict[str, Any]) -> str:
+    explicit = table_cfg.get("sourceTableName") or table_cfg.get("sourceTable")
+    if explicit:
+        return str(explicit)
+    return str(table_key).split("@@", 1)[0]
+
+
 def _build_entry(
     schema_pair: Tuple[str, str],
     table_key: str,
@@ -272,14 +312,16 @@ def _build_entry(
     raw_cd: Dict[str, Any],
     remap: Any,
 ) -> Dict[str, Any]:
-    src_schema, tgt_schema = schema_pair
-    src_table = str(table_cfg.get("sourceTable") or table_key)
-    tgt_table = str(table_cfg.get("targetTable") or src_table)
-    raw_name = table_cfg.get("name")
+    src_schema, schema_tgt_schema = schema_pair
+    tgt_schema = str(table_cfg.get("targetSchema") or schema_tgt_schema)
+    src_table = _source_table_from_cfg(table_key, table_cfg)
+    tgt_table = str(table_cfg.get("targetTable") or table_cfg.get("name") or src_table)
+    raw_entity_name = table_cfg.get("entityName") or table_cfg.get("name")
+    entity_name = str(raw_entity_name) if raw_entity_name else None
     if remap is not None:
         return {
             "table_key": str(table_key),
-            "entity_name": _apply_remap_name(remap, str(raw_name)) if raw_name else None,
+            "entity_name": _apply_remap_name(remap, entity_name),
             "source_schema": remap.schema(src_schema),
             "target_schema": remap.target_schema(tgt_schema),
             "source_table": remap.table(src_schema, src_table),
@@ -288,7 +330,7 @@ def _build_entry(
         }
     return {
         "table_key": str(table_key),
-        "entity_name": str(raw_name) if raw_name else None,
+        "entity_name": entity_name,
         "source_schema": src_schema,
         "target_schema": tgt_schema,
         "source_table": src_table,
@@ -432,20 +474,23 @@ class _RestoreContext:
     remaps_by_new_pid: Dict[str, Any] = field(default_factory=dict)
     entities_cache: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
 
-    def get_entities(self, pid: str) -> List[Dict[str, Any]]:
-        """Return cached entity list for pipeline pid."""
-        if pid not in self.entities_cache:
-            try:
-                raw = self.fetch_fn(f"/pipelines/{pid}/entities", token=self.token)
-                self.entities_cache[pid] = _unwrap_entities(raw)
-            except Exception as exc:  # pylint: disable=broad-except
-                logger.warning(
-                    "Failed to list entities of pipeline %s for conflictDetection restore: %s",
-                    pid,
-                    exc,
-                )
-                self.entities_cache[pid] = []
-        return self.entities_cache[pid]
+    def get_entities(self, pid: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        """Return (entities, error_detail) for pipeline pid; failed GETs are never cached."""
+        if pid in self.entities_cache:
+            return self.entities_cache[pid], None
+        try:
+            raw = self.fetch_fn(f"/pipelines/{pid}/entities", token=self.token)
+            entities = _unwrap_entities(raw)
+            self.entities_cache[pid] = entities
+            return entities, None
+        except Exception as exc:  # pylint: disable=broad-except
+            detail = _error_detail(exc)
+            logger.warning(
+                "Failed to list entities of pipeline %s for conflictDetection restore: %s",
+                pid,
+                detail,
+            )
+            return None, f"could not list entities of pipeline '{pid}': {detail}"
 
 
 def _find_reverse_entity_id(
@@ -469,6 +514,34 @@ def _find_reverse_entity_id(
     return None
 
 
+def _resolve_reverse_pipeline(
+    ctx: _RestoreContext,
+    old_rev_pid: str,
+    entity_label: str,
+) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str]]:
+    new_rev_pid = ctx.pipeline_id_map.get(old_rev_pid)
+    if new_rev_pid is not None:
+        rev_entities, err = ctx.get_entities(new_rev_pid)
+        if err:
+            return None, None, f"conflictDetection not applied on {entity_label}: {err}"
+        return new_rev_pid, rev_entities or [], None
+
+    if not old_rev_pid:
+        return None, None, (
+            f"conflictDetection not applied on {entity_label}: "
+            f"reverse pipeline '{old_rev_pid}' was not imported and was not found on Core Hub"
+        )
+    rev_entities, err = ctx.get_entities(old_rev_pid)
+    if err:
+        return None, None, f"conflictDetection not applied on {entity_label}: {err}"
+    if not rev_entities:
+        return None, None, (
+            f"conflictDetection not applied on {entity_label}: "
+            f"reverse pipeline '{old_rev_pid}' was not imported and was not found on Core Hub"
+        )
+    return old_rev_pid, rev_entities, None
+
+
 def _remap_reverse_entity(
     ctx: _RestoreContext,
     rev: Dict[str, Any],
@@ -478,17 +551,12 @@ def _remap_reverse_entity(
     old_rev_eid = str(rev.get("entityId") or "")
     rev_name = rev.get("entityName")
 
-    new_rev_pid = ctx.pipeline_id_map.get(old_rev_pid)
-    if new_rev_pid is None:
-        if not (old_rev_pid and ctx.get_entities(old_rev_pid)):
-            return None, (
-                f"conflictDetection not applied on {entity_label}: "
-                f"reverse pipeline '{old_rev_pid}' was not imported and was not found on Core Hub"
-            )
-        new_rev_pid = old_rev_pid
+    new_rev_pid, rev_entities, err = _resolve_reverse_pipeline(ctx, old_rev_pid, entity_label)
+    if err or new_rev_pid is None or rev_entities is None:
+        return None, err
 
     new_rev_eid = _find_reverse_entity_id(
-        ctx.get_entities(new_rev_pid),
+        rev_entities,
         old_rev_eid,
         rev_name,
         ctx.remaps_by_new_pid.get(new_rev_pid),
@@ -506,36 +574,54 @@ def _remap_reverse_entity(
     }, None
 
 
+def _is_skipped_entity(
+    entity_label: str,
+    entity: Optional[Dict[str, Any]],
+    skipped_names: Set[str],
+) -> bool:
+    if not skipped_names:
+        return False
+    if entity_label.casefold() in skipped_names:
+        return True
+    actual_name = str((entity or {}).get("entityName") or "")
+    return bool(actual_name) and actual_name.casefold() in skipped_names
+
+
 def _prepare_entity_update(
     ctx: _RestoreContext,
     entry: Dict[str, Any],
     entities: List[Dict[str, Any]],
     label: str,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    entity = _match_entity(entry, entities)
+    skipped_names: Set[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
     entity_label = entry.get("entity_name") or entry.get("table_key") or "unknown"
+    entity = _match_entity(entry, entities)
+    if _is_skipped_entity(entity_label, entity, skipped_names):
+        return None, None, True
     if entity is None:
-        return None, None
+        return None, (
+            f"{label}: entity '{entity_label}' not found on Core Hub; conflictDetection not applied"
+        ), False
     target_ae = _agent_entity_by_type(entity, "Target")
     if target_ae is None:
         return None, (
             f"{label}: entity '{entity_label}' has no Target agentEntity; conflictDetection skipped"
-        )
+        ), False
 
     cd_payload = normalize_for_hub(entry["conflict_detection"])
     if cd_payload is None:
-        return None, None
+        return None, None, False
 
     raw_rev = entry["conflict_detection"].get("reverseEntity")
     if isinstance(raw_rev, dict) and raw_rev.get("pipelineId") and raw_rev.get("entityId"):
         remapped_rev, warn = _remap_reverse_entity(ctx, raw_rev, f"{label}/{entity_label}")
         if warn:
-            return None, warn
+            return None, warn, False
         cd_payload["reverseEntity"] = remapped_rev
 
     target_et = target_ae.setdefault("entityType", {})
     target_et[KEY] = cd_payload
-    return entity, None
+    return entity, None, False
 
 
 def _collect_pipeline_updates(
@@ -543,21 +629,25 @@ def _collect_pipeline_updates(
     new_pid: str,
     label: str,
     entries: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[str]]:
-    entities = ctx.get_entities(new_pid)
-    to_save: List[Dict[str, Any]] = []
+    skipped_names: Set[str],
+) -> Tuple[List[Dict[str, Any]], List[str], int]:
+    entities, get_err = ctx.get_entities(new_pid)
+    if entities is None:
+        return [], [f"{label}: conflictDetection not restored: {get_err}"], 0
+    by_id: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
-    seen_ids: set = set()
+    skipped_count = 0
     for entry in entries:
-        updated, warn = _prepare_entity_update(ctx, entry, entities, label)
-        if warn:
+        updated, warn, was_skipped = _prepare_entity_update(
+            ctx, entry, entities, label, skipped_names
+        )
+        if was_skipped:
+            skipped_count += 1
+        elif warn:
             warnings.append(warn)
-        if updated is not None:
-            eid = str(updated.get("entityId") or id(updated))
-            if eid not in seen_ids:
-                seen_ids.add(eid)
-                to_save.append(updated)
-    return to_save, warnings
+        elif updated is not None:
+            by_id.setdefault(str(updated.get("entityId") or id(updated)), updated)
+    return list(by_id.values()), warnings, skipped_count
 
 
 def _parse_sources(
@@ -582,14 +672,69 @@ def _parse_sources(
     return parsed
 
 
+def _folded_names(names: Optional[Iterable[str]]) -> Set[str]:
+    return {str(n).casefold() for n in (names or ()) if n}
+
+
+def _put_pipeline_updates(
+    ctx: _RestoreContext,
+    new_pid: str,
+    label: str,
+    to_save: List[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        ctx.fetch_fn(
+            ENTITIES_CONFIG_PATH.format(pipeline_id=new_pid),
+            method="PUT",
+            token=ctx.token,
+            body={"entities": to_save},
+        )
+        return f"{label}: conflict detection restored on {len(to_save)} entity(ies)", None
+    except Exception as exc:  # pylint: disable=broad-except
+        detail = _error_detail(exc)
+        logger.warning(
+            "Failed to restore conflictDetection on pipeline %s (%s): %s",
+            label,
+            new_pid,
+            detail,
+        )
+        return None, f"{label}: could not restore conflictDetection: {detail}"
+
+
+def _restore_one_pipeline(
+    ctx: _RestoreContext,
+    label: str,
+    new_pid: str,
+    entries: List[Dict[str, Any]],
+    skipped_names: Set[str],
+) -> Tuple[List[str], List[str]]:
+    to_save, warnings, skipped_count = _collect_pipeline_updates(
+        ctx, new_pid, label, entries, skipped_names
+    )
+    notes: List[str] = []
+    if skipped_count:
+        notes.append(
+            f"{label}: conflict detection left unchanged on {skipped_count} skipped entity(ies)"
+        )
+    if to_save:
+        note, warn = _put_pipeline_updates(ctx, new_pid, label, to_save)
+        if note:
+            notes.append(note)
+        if warn:
+            warnings.append(warn)
+    return notes, warnings
+
+
 def restore_for_pipelines(
     token: str,
     sources: List[Tuple[str, Optional[str], Dict[str, Any], str, Any]],
     fetch: Optional[Fetch] = None,
+    skipped_entities_by_pid: Optional[Dict[str, Iterable[str]]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Phase 2 restore: apply deferred conflictDetection after every pipeline exists.
 
     sources items are (member_name, old_pipeline_id, created_pipeline_dict, yaml_text, remap).
+    skipped_entities_by_pid maps new pipelineId to entityNames skipped in Phase 1.
     Returns (notes, warnings). Makes zero HTTP calls when no pipeline YAML declares active
     conflictDetection.
     """
@@ -600,27 +745,12 @@ def restore_for_pipelines(
 
     notes: List[str] = []
     warnings: List[str] = []
+    skipped_map = skipped_entities_by_pid or {}
     for label, new_pid, entries in parsed:
-        to_save, item_warnings = _collect_pipeline_updates(ctx, new_pid, label, entries)
-        warnings.extend(item_warnings)
-        if not to_save:
-            continue
-        try:
-            ctx.fetch_fn(
-                f"/pipelines/{new_pid}/config/entities",
-                method="PUT",
-                token=ctx.token,
-                body={"entities": to_save},
-            )
-            notes.append(f"{label}: conflict detection restored on {len(to_save)} entity(ies)")
-        except Exception as exc:  # pylint: disable=broad-except
-            detail = _error_detail(exc)
-            logger.warning(
-                "Failed to restore conflictDetection on pipeline %s (%s): %s",
-                label,
-                new_pid,
-                detail,
-            )
-            warnings.append(f"{label}: could not restore conflictDetection: {detail}")
+        p_notes, p_warnings = _restore_one_pipeline(
+            ctx, label, new_pid, entries, _folded_names(skipped_map.get(new_pid))
+        )
+        notes.extend(p_notes)
+        warnings.extend(p_warnings)
 
     return notes, warnings

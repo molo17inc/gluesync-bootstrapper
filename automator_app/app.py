@@ -2065,6 +2065,8 @@ class _ArchiveImport:
     resume_source_pipeline_id: Optional[str] = None
     # Informational lines of the import (agent overrides applied, ...): never a password.
     notes: list[str] = field(default_factory=list)
+    # Entity names skipped in Phase 1 (on_existing == "skip"), keyed by pipelineId, so Phase 2 leaves them untouched.
+    skipped_entities_by_pid: Dict[str, set] = field(default_factory=dict)
     # Per pipeline id: what its entity runs created / failed / skipped, and whether anything went wrong.
     outcomes: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # The custom import plan of this run (empty: Import All) and the agent passwords of this request only
@@ -2897,8 +2899,11 @@ def _record_entity_counts(job: _ArchiveImport, pipeline_id: Any, result_run: dic
     outcome["created"] += int(counts.get("successful") or 0)
     outcome["failed"] += int(counts.get("failed") or 0)
     report = getattr(run_options, "report", None)
-    skipped = len(getattr(report, "skipped_existing", None) or [])
+    skipped_names = getattr(report, "skipped_existing", None) or []
+    skipped = len(skipped_names)
     outcome["skipped"] += skipped
+    if skipped_names:
+        job.skipped_entities_by_pid.setdefault(str(pipeline_id), set()).update(skipped_names)
     if counts.get("errors") and not counts.get("successful") and not counts.get("failed") and not skipped:
         outcome["runErrors"] += 1
 
@@ -3657,16 +3662,32 @@ def _import_archive_pipelines(job: _ArchiveImport) -> None:
             old_pid = _resolve_pipeline_identity(yaml_text, stem_no_ext)[0]
             audit_sources.append((name, old_pid, created, yaml_text))
             choices = _plan_choices(job, pipeline_plan)
-            conflict_sources.append((name, old_pid, created, yaml_text, choices.get("remap") if choices else None))
+            conflict_sources.append((name, old_pid, created, yaml_text, _effective_remap(choices)))
     _restore_conflict_detection(job, conflict_sources)
     _restore_transactions_audits(job, audit_sources)
 
 
+def _effective_remap(choices: Optional[Dict[str, Any]]) -> Any:
+    """Effective Remap used in Phase 1: environment remap merged with the pipeline's custom plan remap."""
+    env_opts = import_options.from_env_if_requested()
+    base = env_opts.remap if env_opts and env_opts.remap else None
+    plan_remap = choices.get("remap") if choices else None
+    if base and plan_remap:
+        return base.merged(plan_remap)
+    return plan_remap or base
+
+
 def _restore_conflict_detection(job: _ArchiveImport, sources: list) -> None:
     """Phase 2 of multi-pipeline restore: apply entity-level conflictDetection once every pipeline exists."""
-    notes, warnings = conflict_detection.restore_for_pipelines(state.token, sources)
-    job.notes.extend(notes)
-    _merge_warnings(job, warnings)
+    try:
+        notes, warnings = conflict_detection.restore_for_pipelines(
+            state.token, sources, skipped_entities_by_pid=job.skipped_entities_by_pid
+        )
+        job.notes.extend(notes)
+        _merge_warnings(job, warnings)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.exception("Unexpected error during Phase 2 conflictDetection restore")
+        _merge_warnings(job, [f"conflictDetection restore failed unexpectedly: {exc}"])
 
 
 def _restore_transactions_audits(job: _ArchiveImport, sources: list) -> None:

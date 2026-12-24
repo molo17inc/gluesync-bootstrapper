@@ -72,6 +72,7 @@ from courier_export import agent_key, export_pipeline_courier
 from courier_inbound_support import INBOUND_COLLECTION_KEY, is_http_source_agent
 from courier_support import is_courier_agent
 from function_collection import fetch_function_collection
+import conflict_detection
 import transactions_audit
 from export_template_from_corehub import (
     fetch_pipeline_entities,
@@ -515,7 +516,9 @@ def align_source_custom_properties(original: Dict[str, Any], restored: Dict[str,
 def _normalize_entities(side: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     agent_sides = _agent_sides(side.get("agents") or [])
     return {
-        name: drop_computed_partitions(normalize(normalize_table_ids(entity, agent_sides), side["idMap"]))
+        name: _drop_conflict_detection_volatile(
+            drop_computed_partitions(normalize(normalize_table_ids(entity, agent_sides), side["idMap"]))
+        )
         for name, entity in key_by_name(side["entities"], "entityName").items()
     }
 
@@ -628,6 +631,87 @@ def _drop_audit_volatile(document: Any) -> Any:
     return document
 
 
+def comparable_conflict_detection(value: Any) -> Any:
+    """A conflictDetection block with cross-pipeline reverseEntity IDs dropped (compared by entityName)."""
+    if not isinstance(value, dict):
+        return value
+    cleaned = dict(value)
+    rev = cleaned.get("reverseEntity")
+    if isinstance(rev, dict):
+        cleaned["reverseEntity"] = {
+            k: v for k, v in rev.items() if k not in ("pipelineId", "entityId")
+        }
+    return cleaned
+
+
+def _drop_conflict_detection_volatile(node: Any) -> Any:
+    """Replace cross-pipeline reverseEntity IDs anywhere inside an entity or YAML tree."""
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == conflict_detection.KEY and isinstance(v, dict):
+                out[k] = comparable_conflict_detection(v)
+            else:
+                out[k] = _drop_conflict_detection_volatile(v)
+        return out
+    if isinstance(node, list):
+        return [_drop_conflict_detection_volatile(item) for item in node]
+    return node
+
+
+def _export_reverse_entity_names(export_text: Any) -> Dict[str, str]:
+    """Map entityName -> reverseEntity.entityName from an exported YAML document."""
+    if not isinstance(export_text, str) or not export_text.strip():
+        return {}
+    doc = yaml.safe_load(strip_export_header(export_text)) or {}
+    out: Dict[str, str] = {}
+    for entry in conflict_detection.extract_from_yaml(doc):
+        ename = entry.get("entity_name")
+        rev = (entry.get("conflict_detection") or {}).get("reverseEntity")
+        if ename and isinstance(rev, dict) and rev.get("entityName"):
+            out[str(ename)] = str(rev["entityName"])
+    return out
+
+
+def _target_conflict_detection(entity: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    for ae in entity.get("agentEntities") or []:
+        if not isinstance(ae, dict):
+            continue
+        et = ae.get("entityType") or {}
+        if et.get("type") == "Target" and conflict_detection.is_active(et.get(conflict_detection.KEY)):
+            return et[conflict_detection.KEY]
+    return None
+
+
+def _extract_side_conflict_detection(side: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Map entityName -> comparable active conflictDetection for one side of a round trip."""
+    export_rev_names = _export_reverse_entity_names(side.get("export"))
+    result: Dict[str, Dict[str, Any]] = {}
+    for name, entity in key_by_name(side.get("entities") or [], "entityName").items():
+        raw_cd = _target_conflict_detection(entity)
+        if raw_cd is None:
+            continue
+        comp = comparable_conflict_detection(raw_cd)
+        if isinstance(comp.get("reverseEntity"), dict) and name in export_rev_names:
+            comp["reverseEntity"].setdefault("entityName", export_rev_names[name])
+        result[name] = comp
+    return result
+
+
+def check_conflict_detection(original: Dict[str, Any], restored: Dict[str, Any]) -> Check:
+    check = Check("conflict-detection", "Restored entities keep the same conflictDetection configuration")
+    left = _extract_side_conflict_detection(original)
+    right = _extract_side_conflict_detection(restored)
+    if left == right:
+        check.message = f"{len(left)} entity conflictDetection policy(ies) match"
+        return check
+    check.fail(
+        "entity conflictDetection configuration differs after restore",
+        unified_diff(left, right, "original/conflictDetection", "restored/conflictDetection"),
+    )
+    return check
+
+
 def check_transactions_audit(original: Dict[str, Any], restored: Dict[str, Any]) -> Check:
     check = Check("transactions-audit", "The restored pipeline has the transactions audit configuration of the original")
     left, right = comparable_audit(original.get("transactionsAudit")), comparable_audit(restored.get("transactionsAudit"))
@@ -641,10 +725,10 @@ def check_transactions_audit(original: Dict[str, Any], restored: Dict[str, Any])
 
 def check_export_stable(original: Dict[str, Any], restored: Dict[str, Any]) -> Check:
     check = Check("export-is-stable", "Exporting the restored pipeline gives back the same YAML")
-    left = normalize(_drop_audit_volatile(_drop_export_column_ids(
-        yaml.safe_load(strip_export_header(original["export"])) or {})), original["idMap"])
-    right = normalize(_drop_audit_volatile(_drop_export_column_ids(
-        yaml.safe_load(strip_export_header(restored["export"])) or {})), restored["idMap"])
+    left = normalize(_drop_conflict_detection_volatile(_drop_audit_volatile(_drop_export_column_ids(
+        yaml.safe_load(strip_export_header(original["export"])) or {}))), original["idMap"])
+    right = normalize(_drop_conflict_detection_volatile(_drop_audit_volatile(_drop_export_column_ids(
+        yaml.safe_load(strip_export_header(restored["export"])) or {}))), restored["idMap"])
     if left == right:
         check.message = "both exports are identical"
         return check
@@ -834,6 +918,8 @@ def run_checks(original: Dict[str, Any], restored: Dict[str, Any], expects_sched
         checks.append(check_function_collection(original, restored))
     if original.get("courier") or restored.get("courier"):
         checks.append(check_courier(original, restored))
+    if _extract_side_conflict_detection(original) or _extract_side_conflict_detection(restored):
+        checks.append(check_conflict_detection(original, restored))
     if original.get("transactionsAudit") or restored.get("transactionsAudit"):
         checks.append(check_transactions_audit(original, restored))
     return checks

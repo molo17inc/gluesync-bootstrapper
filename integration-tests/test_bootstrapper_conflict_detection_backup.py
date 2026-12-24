@@ -148,19 +148,19 @@ class TestConflictDetectionExport(unittest.TestCase):
 
 
 class TestConflictDetectionImport(unittest.TestCase):
-    def test_single_pipeline_import_sets_entity_type_and_omits_from_custom_properties(self):
+    def test_single_pipeline_import_sets_entity_type_and_strips_stale_reverse_entity(self):
         custom_cfg = {
             "customProperties": {
                 "target": {
                     "insertConflictStrategy": "SKIP",
                     "conflictDetection": {
-                        "mode": "BEFORE_IMAGE",
+                        "mode": "before_image",  # lowercase normalized to uppercase
                         "gluesyncOwnedColumns": ["GS_TS"],
                         "reverseEntity": {
                             "pipelineId": "p-ba",
                             "entityId": "e-ba",
                             "sameDataConfirmed": True,
-                            "entityName": "items_ba",  # helper key must be stripped before Hub
+                            "entityName": "items_ba",
                         },
                     },
                 }
@@ -169,12 +169,54 @@ class TestConflictDetectionImport(unittest.TestCase):
         run = SimpleNamespace(schema=SimpleNamespace(global_source_custom_properties={}, global_target_custom_properties={}))
         props = cae._table_properties(run, custom_cfg, "ITEMS")
         self.assertNotIn("conflictDetection", props.target)
-        target_et = cae._target_entity_type(props.target, None, None, props.udf_config, props.conflict_detection_cfg)
+        with patch.object(cd.logger, "warning") as warn_mock:
+            target_et = cae._target_entity_type(props.target, None, None, props.udf_config, props.conflict_detection_cfg)
         self.assertEqual(target_et["conflictDetection"], {
             "mode": "BEFORE_IMAGE",
             "gluesyncOwnedColumns": ["GS_TS"],
-            "reverseEntity": {"pipelineId": "p-ba", "entityId": "e-ba", "sameDataConfirmed": True},
         })
+        self.assertTrue(warn_mock.called)
+        self.assertIn("stripping reverseEntity", warn_mock.call_args[0][0])
+
+    def test_multitable_import_applies_and_defers_conflict_detection(self):
+        cb = SimpleNamespace(
+            run=SimpleNamespace(
+                grouped=False,
+                ctx=SimpleNamespace(target_agent_id="tgt-1"),
+            ),
+            mt_entries=[],
+            target_tables_properties={},
+            target_tables=[],
+            target_columns=[],
+            mt_field_functions=None,
+        )
+        last_table_data = {
+            "customProperties": {
+                "target": {
+                    "conflictDetection": {
+                        "mode": "BEFORE_IMAGE",
+                        "reverseEntity": {"pipelineId": "old-p", "entityId": "old-e"},
+                    }
+                }
+            }
+        }
+        with patch.object(cae, "_legacy_chain_matrix", return_value=[]):
+            with patch.object(cd.logger, "warning") as warn_mock:
+                ent = cae._chain_target_entity(cb, "SCH.CHAIN_ENT", [], last_table_data)
+            self.assertEqual(ent["entityType"]["conflictDetection"], {"mode": "BEFORE_IMAGE"})
+            self.assertNotIn("conflictDetection", ent["customProperties"])
+            self.assertTrue(warn_mock.called)
+            self.assertIn("stripping reverseEntity", warn_mock.call_args[0][0])
+
+            with import_options.use(import_options.ImportOptions(defer_conflict_detection=True)):
+                ent_deferred = cae._chain_target_entity(cb, "SCH.CHAIN_ENT", [], last_table_data)
+            self.assertNotIn("conflictDetection", ent_deferred["entityType"])
+
+    def test_normalize_for_hub_uppercases_mode(self):
+        self.assertEqual(
+            cd.normalize_for_hub({"mode": " before_image "}),
+            {"mode": "BEFORE_IMAGE"},
+        )
 
     def test_default_none_not_sent_to_hub_for_pre_234_compatibility(self):
         custom_cfg = {"customProperties": {"target": {"conflictDetection": {"mode": "NONE"}}}}
@@ -240,7 +282,8 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                     "whitelist": ["ITEMS"],
                     "custom": {
                         "ITEMS": {
-                            "name": "items_ab",
+                            "name": "ITEMS",
+                            "entityName": "items_ab",
                             "keys": ["ID"],
                             "customProperties": {"target": {"insertConflictStrategy": "SKIP", "conflictDetection": {"mode": "BEFORE_IMAGE"}}},
                         }
@@ -255,7 +298,8 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                     "whitelist": ["ITEMS"],
                     "custom": {
                         "ITEMS": {
-                            "name": "items_ba",
+                            "name": "ITEMS",
+                            "entityName": "items_ba",
                             "keys": ["ID"],
                             "customProperties": {"target": {"insertConflictStrategy": "UPSERT", "conflictDetection": {"mode": "BEFORE_IMAGE"}}},
                         }
@@ -287,7 +331,8 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                     "whitelist": ["ITEMS"],
                     "custom": {
                         "ITEMS": {
-                            "name": "items_ab",
+                            "name": "ITEMS",
+                            "entityName": "items_ab",
                             "customProperties": {
                                 "target": {
                                     "conflictDetection": {
@@ -313,7 +358,8 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                     "whitelist": ["ITEMS"],
                     "custom": {
                         "ITEMS": {
-                            "name": "items_ba",
+                            "name": "ITEMS",
+                            "entityName": "items_ba",
                             "customProperties": {
                                 "target": {
                                     "conflictDetection": {
@@ -470,7 +516,8 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
                     "whitelist": ["orders"],
                     "custom": {
                         "orders": {
-                            "name": "orders_ab",
+                            "name": "orders",
+                            "entityName": "orders_ab",
                             "customProperties": {
                                 "target": {
                                     "conflictDetection": {"mode": "BEFORE_IMAGE"},
@@ -509,6 +556,169 @@ class TestConflictDetectionTwoPhaseRestore(unittest.TestCase):
         self.assertEqual(len(put_payloads), 1)
         saved_target = put_payloads[0]["entities"][0]["agentEntities"][1]["entityType"]
         self.assertEqual(saved_target["conflictDetection"], {"mode": "BEFORE_IMAGE"})
+
+    def test_phase2_matches_real_export_entity_name_duplicate_tables_and_target_schema(self):
+        """Real export writes name=target_table and entityName=entity_name, plus sourceTableName/targetSchema."""
+        yaml_ab = yaml.safe_dump({
+            "SCH_A": {
+                "target": "SCH_B",
+                "tables": {
+                    "whitelist": ["ITEMS", "ITEMS@@2"],
+                    "custom": {
+                        "ITEMS": {
+                            "name": "ITEMS_TGT",
+                            "entityName": "SCH_A.ITEMS_PRIMARY",
+                            "customProperties": {"target": {"conflictDetection": {"mode": "BEFORE_IMAGE"}}},
+                        },
+                        "ITEMS@@2": {
+                            "name": "ITEMS_TGT",
+                            "entityName": "SCH_A.ITEMS_SECONDARY",
+                            "sourceTableName": "ITEMS",
+                            "targetSchema": "SCH_B_ALT",
+                            "customProperties": {"target": {"conflictDetection": {"mode": "BEFORE_IMAGE", "granularity": "COLUMN"}}},
+                        },
+                    },
+                },
+            }
+        })
+        # Also include an unrelated entity whose entityName equals the target table name "ITEMS_TGT"
+        # to prove Phase 2 matches entityName, NOT name.
+        unrelated = _make_entity("e-unrelated", "ITEMS_TGT", "SCH_A", "OTHER", "SCH_B", "OTHER")
+        primary = _make_entity("e-1", "PRE_SCH_A.ITEMS_PRIMARY", "SCH_A", "ITEMS", "SCH_B", "ITEMS_TGT")
+        secondary = _make_entity("e-2", "PRE_SCH_A.ITEMS_SECONDARY", "SCH_A", "ITEMS", "SCH_B_ALT", "ITEMS_TGT")
+        rev1 = _make_entity("e-rev-1", "SCH_B.ITEMS_REV", "SCH_B", "ITEMS_TGT", "SCH_A", "ITEMS")
+        rev2 = _make_entity("e-rev-2", "SCH_B_ALT.ITEMS_REV", "SCH_B_ALT", "ITEMS_TGT", "SCH_A", "ITEMS")
+        store, puts, fake_fetch = self._make_fake_hub({"new-ab": [unrelated, primary, secondary], "new-ba": [rev1, rev2]})
+        remap = import_options.Remap(entity_prefix="PRE_")
+        notes, warnings = cd.restore_for_pipelines(
+            "tok",
+            [("ab.yaml", "old-ab", {"pipelineId": "new-ab", "pipelineName": "A to B"}, yaml_ab, remap)],
+            fetch=fake_fetch,
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(len(puts), 1)
+        saved_ids = [e["entityId"] for e in puts[0][1]]
+        self.assertEqual(saved_ids, ["e-1", "e-2"])
+        self.assertNotIn("conflictDetection", unrelated["agentEntities"][1]["entityType"])
+        self.assertEqual(primary["agentEntities"][1]["entityType"]["conflictDetection"], {"mode": "BEFORE_IMAGE"})
+        self.assertEqual(
+            secondary["agentEntities"][1]["entityType"]["conflictDetection"],
+            {"mode": "BEFORE_IMAGE", "granularity": "COLUMN"},
+        )
+
+    def test_phase2_warns_when_entity_not_found_instead_of_silent_drop(self):
+        yaml_ab = yaml.safe_dump({
+            "SCH_A": {
+                "target": "SCH_B",
+                "tables": {
+                    "custom": {
+                        "MISSING": {
+                            "name": "MISSING",
+                            "entityName": "SCH_A.MISSING_ENT",
+                            "customProperties": {"target": {"conflictDetection": {"mode": "BEFORE_IMAGE"}}},
+                        }
+                    }
+                },
+            }
+        })
+        _store, puts, fake_fetch = self._make_fake_hub({"new-ab": []})
+        notes, warnings = cd.restore_for_pipelines(
+            "tok",
+            [("ab.yaml", "old-ab", {"pipelineId": "new-ab", "pipelineName": "A to B"}, yaml_ab, None)],
+            fetch=fake_fetch,
+        )
+        self.assertEqual(puts, [])
+        self.assertEqual(notes, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("SCH_A.MISSING_ENT", warnings[0])
+        self.assertIn("not found", warnings[0])
+
+    def test_phase2_get_entities_failure_is_not_cached_and_emits_warning(self):
+        calls = {"n": 0}
+        ent = _make_entity("e-1", "SCH_A.ITEMS", "SCH_A", "ITEMS", "SCH_B", "ITEMS")
+
+        def flaky_fetch(path, method="GET", token=None, body=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient 503")
+            return [ent]
+
+        ctx = cd._RestoreContext(token="tok", fetch_fn=flaky_fetch)
+        ents1, err1 = ctx.get_entities("p-1")
+        self.assertIsNone(ents1)
+        self.assertIn("transient 503", err1)
+        self.assertNotIn("p-1", ctx.entities_cache)
+
+        ents2, err2 = ctx.get_entities("p-1")
+        self.assertIsNone(err2)
+        self.assertEqual(len(ents2), 1)
+
+    def test_phase2_respects_skipped_existing_entities(self):
+        yaml_ab = yaml.safe_dump({
+            "SCH_A": {
+                "target": "SCH_B",
+                "tables": {
+                    "custom": {
+                        "ITEMS": {
+                            "name": "ITEMS",
+                            "entityName": "items_ab",
+                            "customProperties": {"target": {"conflictDetection": {"mode": "BEFORE_IMAGE"}}},
+                        }
+                    }
+                },
+            }
+        })
+        store, puts, fake_fetch = self._make_fake_hub({
+            "new-ab": [_make_entity("e-1", "items_ab", "SCH_A", "ITEMS", "SCH_B", "ITEMS")],
+        })
+        notes, warnings = cd.restore_for_pipelines(
+            "tok",
+            [("ab.yaml", "old-ab", {"pipelineId": "new-ab", "pipelineName": "A to B"}, yaml_ab, None)],
+            fetch=fake_fetch,
+            skipped_entities_by_pid={"new-ab": {"items_ab"}},
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(puts, [])
+        self.assertTrue(any("skipped" in n for n in notes))
+        self.assertNotIn("conflictDetection", store["new-ab"][0]["agentEntities"][1]["entityType"])
+
+    def test_export_reverse_lookup_failure_is_not_cached_and_warns(self):
+        calls = {"n": 0}
+        warnings = []
+
+        def flaky_fetch(path, method="GET", token=None, body=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return [{"entityId": "e-ba", "entityName": "items_ba"}]
+
+        resolver = cd.make_reverse_entity_name_resolver("tok", fetch=flaky_fetch, warnings=warnings)
+        with patch.object(cd.logger, "warning") as warn_mock:
+            self.assertIsNone(resolver("p-ba", "e-ba"))
+        self.assertTrue(warn_mock.called)
+        self.assertEqual(len(warnings), 1)
+        # Subsequent call retries and succeeds because failure was not cached
+        self.assertEqual(resolver("p-ba", "e-ba"), "items_ba")
+
+    def test_app_effective_remap_merges_env_and_plan_remap(self):
+        import automator_app.app as automator_app
+        env_remap = import_options.Remap(entity_prefix="ENV_", schemas={"A": "A_ENV"})
+        plan_remap = import_options.Remap(schemas={"A": "A_PLAN"})
+        env_opts = import_options.ImportOptions(remap=env_remap)
+        with patch.object(import_options, "from_env_if_requested", return_value=env_opts):
+            merged = automator_app._effective_remap({"remap": plan_remap})
+            self.assertEqual(merged.entity_prefix, "ENV_")
+            self.assertEqual(merged.schema("A"), "A_PLAN")
+            env_only = automator_app._effective_remap(None)
+            self.assertEqual(env_only.entity_prefix, "ENV_")
+
+    def test_app_restore_conflict_detection_exception_becomes_warning(self):
+        import automator_app.app as automator_app
+        job = automator_app._ArchiveImport(contents=b"", agents_list=[], meta_by_old_id={}, udf_root=None)
+        with patch.object(cd, "restore_for_pipelines", side_effect=RuntimeError("unexpected crash")):
+            automator_app._restore_conflict_detection(job, [])
+        self.assertTrue(any("unexpected crash" in w for w in job.warnings))
 
 
 if __name__ == "__main__":
