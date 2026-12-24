@@ -64,6 +64,7 @@ import ai_settings
 import export_secrets
 import import_plan
 import import_secrets
+import conflict_detection
 import transactions_audit
 from courier_export import export_courier_block
 from courier_support import status_of
@@ -1909,7 +1910,10 @@ def export_pipeline_yaml(
     entities = fetch_pipeline_entities(token, pipeline_id)
     entities_by_id = build_entities_maps(entities)
     group_id_to_name, _, groups_by_name = fetch_groups_map(token, pipeline_id)
-    schemas = build_schemas_from_entities(entities, group_id_to_name)
+    schemas = build_schemas_from_entities(
+        entities, group_id_to_name,
+        resolve_reverse_name=conflict_detection.make_reverse_entity_name_resolver(token),
+    )
 
     # Align schema-level type hints with agents.json-based inference used elsewhere
     source_type, target_type = infer_agent_schema_types(

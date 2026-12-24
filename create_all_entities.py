@@ -47,6 +47,7 @@ from technical_fields import (
 import multi_member
 import create_user_defined_functions as udf_module
 from courier_support import COURIER_AGENT_TAG
+import conflict_detection
 import import_options
 import import_plan
 from pathlib import Path
@@ -2346,7 +2347,8 @@ _TARGET_ONLY_COLUMNS_KEY = 'targetOnlyColumns'
 
 # customProperties.target keys the target entityType handles itself, excluded from the passthrough spread
 _TARGET_HANDLED_KEYS = frozenset({'allowedOperations', 'skipDeletion', 'snapshotWritingConcurrency',
-                                  'useBulkOperationsDuringCDC', 'useBulkOperationsWhileSnapshot', 'udf'})
+                                  'useBulkOperationsDuringCDC', 'useBulkOperationsWhileSnapshot', 'udf',
+                                  conflict_detection.KEY})
 
 
 def _build_table_lookup(table_list, default_schema_name):
@@ -3099,6 +3101,7 @@ class _TableProperties:
     partition_max: Any
     udf_config: Any
     is_unlocked_schema: Any
+    conflict_detection_cfg: Any = None
 
 
 def _log_snapshot_write_method(custom_config, label, duplicate):
@@ -3133,8 +3136,9 @@ def _table_properties(run, custom_config, label, duplicate=False):
         partition_config = custom_config.get('partitions')
     partition_column_name, partition_max_partitions = _parse_partition_config(partition_config)
 
-    # Store UDF configuration separately (will be added to entityType, not customProperties)
+    # Store UDF and conflictDetection separately (they belong on entityType, not customProperties)
     udf_config = target_custom_properties.pop('udf', None)
+    conflict_detection_cfg = target_custom_properties.pop(conflict_detection.KEY, None)
 
     # Check if this table is configured for unlocked schema
     is_unlocked_schema = custom_config.get('unlockedSchema', False)
@@ -3149,7 +3153,7 @@ def _table_properties(run, custom_config, label, duplicate=False):
         return None
 
     return _TableProperties(source_custom_properties, target_custom_properties, partition_column_name,
-                            partition_max_partitions, udf_config, is_unlocked_schema)
+                            partition_max_partitions, udf_config, is_unlocked_schema, conflict_detection_cfg)
 
 
 def _document_key_column_id(run, columns, key_name, table_label, duplicate):
@@ -3258,7 +3262,8 @@ def _source_entity(run, pair, columns_def, source_custom_properties, verbose):
     }
 
 
-def _target_entity_type(target_custom_properties, processed_filters, processed_snapshot_delete_filters, udf_config):
+def _target_entity_type(target_custom_properties, processed_filters, processed_snapshot_delete_filters, udf_config,
+                        conflict_detection_cfg=None):
     """The target entityType of a SingleTable entity, before its columns are assembled.
 
     Holds allowedOperations and the bulk operations settings; any unknown customProperties.target keys are
@@ -3289,6 +3294,10 @@ def _target_entity_type(target_custom_properties, processed_filters, processed_s
         target_entity_type["udf"] = udf_config
         # Also add mappingFunctionInfo for the first UDF
         target_entity_type["mappingFunctionInfo"] = udf_config[0]
+    if not import_options.current().defer_conflict_detection:
+        normalized_cd = conflict_detection.normalize_for_hub(conflict_detection_cfg)
+        if normalized_cd is not None:
+            target_entity_type[conflict_detection.KEY] = normalized_cd
     return target_entity_type
 
 
@@ -3683,7 +3692,7 @@ def _add_discovered_table_entity(run, table, pair, props, document_key):
 
     source_entity = _source_entity(run, pair, columns_def, props.source, verbose=True)
     target_entity_type = _target_entity_type(props.target, processed_filters, processed_snapshot_delete_filters,
-                                             props.udf_config)
+                                             props.udf_config, props.conflict_detection_cfg)
 
     target_side = _discovered_table_target_side(run, pair, source, target_entity_type)
     if target_side is None:
@@ -3837,7 +3846,7 @@ def _add_duplicate_table_entity(run, pair, props, document_key, yaml_table_key):
 
     source_entity = _source_entity(run, pair, columns_def, props.source, verbose=False)
     target_entity_type = _target_entity_type(props.target, processed_filters, processed_snapshot_delete_filters,
-                                             props.udf_config)
+                                             props.udf_config, props.conflict_detection_cfg)
 
     try:
         side_pair = _TablePair(yaml_table_key, pair.target_table_name, pair.columns, custom_config,

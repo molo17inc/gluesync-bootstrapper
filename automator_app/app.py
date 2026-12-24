@@ -70,6 +70,7 @@ from commons import (extract_all_schemas_from_yaml, extract_schema_types_from_ya
 from . import corehub
 from .gs1_routes import register_gs1_routes
 import ai_settings
+import conflict_detection
 import transactions_audit
 from .corehub import PipelineInMaintenanceError
 from .state import state
@@ -2777,7 +2778,7 @@ def _create_schema_pair_entities(job: _ArchiveImport, entities: _PipelineEntitie
     commons.take_schedule_failures()  # only what this run fails to restore counts
     try:
         run_options = _entity_import_options(entities.pending_agent_types, entities.default_on_existing,
-                                             entities.plan_choices)
+                                             entities.plan_choices, defer_conflict_detection=True)
         result_run = corehub.run_create_entities(
             token=state.token,
             base_url=state.base_url,
@@ -2846,7 +2847,8 @@ def _with_plan_choices(options: Any, plan_choices: Dict[str, Any]) -> Any:
 
 
 def _entity_import_options(pending_agent_types: frozenset, default_on_existing: Optional[str] = None,
-                           plan_choices: Optional[Dict[str, Any]] = None):
+                           plan_choices: Optional[Dict[str, Any]] = None,
+                           defer_conflict_detection: bool = False):
     """The import options of an entity run: from the environment, and, when the SOURCE agent's credentials are
     pending, no discovery at all (entities built from the backup YAML: Core Hub 2.3.1 refuses them with 400 "a
     modified entity is saved only when its keys can be checked" while the agents are unreachable).
@@ -2860,6 +2862,9 @@ def _entity_import_options(pending_agent_types: frozenset, default_on_existing: 
     if default_on_existing and not (options and options.on_existing):
         options = options or import_options.ImportOptions.from_env()
         options.on_existing = default_on_existing
+    if defer_conflict_detection:
+        options = options or import_options.ImportOptions.from_env()
+        options.defer_conflict_detection = True
     if "SOURCE" not in pending_agent_types:
         return options
     options = options or import_options.ImportOptions.from_env()
@@ -3629,6 +3634,7 @@ def _import_archive_pipelines(job: _ArchiveImport) -> None:
     """Second pass: process each per-pipeline YAML and recreate pipeline + entities (or resume one pipeline)."""
     members = _archive_pipeline_members(job.contents, job.errors)
     audit_sources: list = []
+    conflict_sources: list = []
 
     if job.resume_pipeline_id:
         members = _resume_candidates(job, members)
@@ -3648,8 +3654,19 @@ def _import_archive_pipelines(job: _ArchiveImport) -> None:
             created = job.created_pipelines[-1]
             outcome = _outcome(job, created.get("pipelineId"), created.get("pipelineName"))
             outcome["errors"] += len(job.errors) - errors_before
-            audit_sources.append((name, _resolve_pipeline_identity(yaml_text, stem_no_ext)[0], created, yaml_text))
+            old_pid = _resolve_pipeline_identity(yaml_text, stem_no_ext)[0]
+            audit_sources.append((name, old_pid, created, yaml_text))
+            choices = _plan_choices(job, pipeline_plan)
+            conflict_sources.append((name, old_pid, created, yaml_text, choices.get("remap") if choices else None))
+    _restore_conflict_detection(job, conflict_sources)
     _restore_transactions_audits(job, audit_sources)
+
+
+def _restore_conflict_detection(job: _ArchiveImport, sources: list) -> None:
+    """Phase 2 of multi-pipeline restore: apply entity-level conflictDetection once every pipeline exists."""
+    notes, warnings = conflict_detection.restore_for_pipelines(state.token, sources)
+    job.notes.extend(notes)
+    _merge_warnings(job, warnings)
 
 
 def _restore_transactions_audits(job: _ArchiveImport, sources: list) -> None:

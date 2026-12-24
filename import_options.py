@@ -388,6 +388,7 @@ class ImportOptions:
     allow_missing_tables: bool = False
     on_existing: Optional[str] = None
     corehub_version: Optional[str] = None
+    defer_conflict_detection: bool = False
     report: ImportReport = field(default_factory=ImportReport)
 
     def __post_init__(self):

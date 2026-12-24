@@ -32,6 +32,7 @@ import yaml
 
 from commons import fetch_core_hub, get_table_columns, is_length_type, is_temporal_type, catalog_type_for_agent_tag, \
     embedded_agent_categories, agent_types_by_tag, sql_or_nosql
+import conflict_detection
 import transactions_audit
 from courier_routine_entities import ROUTINE_TABLE_TYPE
 from field_function_utils import apply_field_functions_to_column_mappings, normalize_expression_for_yaml
@@ -508,6 +509,8 @@ def init_schema_cfg(target_schema: str) -> Dict[str, Any]:
 def build_schemas_from_entities(
     entities: List[Dict[str, Any]],
     group_id_to_name: Dict[str, str],
+    *,
+    resolve_reverse_name: Optional[conflict_detection.ReverseNameResolver] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Reconstruct schema/table-level configuration from entities."""
     schemas: Dict[str, Dict[str, Any]] = {}
@@ -544,7 +547,10 @@ def build_schemas_from_entities(
         if entity_type == "MultiTable":
             _process_multitable_entity(ent, source_ae, target_ae, schemas, group_id_to_name)
         else:
-            _process_single_entity(ent, source_ae, target_ae, schemas, group_id_to_name)
+            _process_single_entity(
+                ent, source_ae, target_ae, schemas, group_id_to_name,
+                resolve_reverse_name=resolve_reverse_name,
+            )
 
     # If we were able to infer a single source/target type across all entities,
     # propagate them to each schema configuration so they can be exported to YAML.
@@ -1182,7 +1188,12 @@ def _udf_config(target_et: Dict[str, Any]) -> Any:
 _DEFAULT_ALLOWED_OPERATIONS = ["INSERT", "DELETE", "UPDATE", "TRUNCATE"]
 
 
-def _lift_nondefault_target_settings(target_cp: Dict[str, Any], target_et: Dict[str, Any]) -> None:
+def _lift_nondefault_target_settings(
+    target_cp: Dict[str, Any],
+    target_et: Dict[str, Any],
+    *,
+    resolve_reverse_name: Optional[conflict_detection.ReverseNameResolver] = None,
+) -> None:
     """Merge non-default entityType settings into ``customProperties.target`` (in place)."""
     # Snapshot concurrency: expose only when different from default 1
     snapshot_conc = target_et.get("snapshotWritingConcurrency")
@@ -1210,8 +1221,15 @@ def _lift_nondefault_target_settings(target_cp: Dict[str, Any], target_et: Dict[
         if isinstance(cmd, str) and cmd.strip():
             target_cp[cmd_key] = cmd
 
+    conflict_detection.lift_for_export(target_cp, target_et, resolve_reverse_name=resolve_reverse_name)
 
-def _target_custom_properties(target_ae: Dict[str, Any], target_et: Dict[str, Any]) -> Dict[str, Any]:
+
+def _target_custom_properties(
+    target_ae: Dict[str, Any],
+    target_et: Dict[str, Any],
+    *,
+    resolve_reverse_name: Optional[conflict_detection.ReverseNameResolver] = None,
+) -> Dict[str, Any]:
     """``customProperties.target`` of a table: its own custom properties and the non-default target settings."""
     target_cp = (target_ae.get("customProperties") or {}).copy()
 
@@ -1219,7 +1237,7 @@ def _target_custom_properties(target_ae: Dict[str, Any], target_et: Dict[str, An
     if udf_cfg:
         target_cp["udf"] = udf_cfg
 
-    _lift_nondefault_target_settings(target_cp, target_et)
+    _lift_nondefault_target_settings(target_cp, target_et, resolve_reverse_name=resolve_reverse_name)
     return target_cp
 
 
@@ -1239,6 +1257,8 @@ def _process_single_entity(
     target_ae: Dict[str, Any],
     schemas: Dict[str, Dict[str, Any]],
     group_id_to_name: Dict[str, str],
+    *,
+    resolve_reverse_name: Optional[conflict_detection.ReverseNameResolver] = None,
 ) -> None:
     """Process a SingleTable/NoSqlEntity entity into schema/table configuration."""
     entity_name = ent.get("entityName", "")
@@ -1312,7 +1332,7 @@ def _process_single_entity(
 
     # Custom properties
     source_cp = _source_custom_properties(source_ae)
-    target_cp = _target_custom_properties(target_ae, target_et)
+    target_cp = _target_custom_properties(target_ae, target_et, resolve_reverse_name=resolve_reverse_name)
     _attach_custom_properties(table_cfg, source_cp, target_cp)
 
 
@@ -2215,7 +2235,10 @@ def render_pipeline_export(token: str, pipeline_id: str) -> str:
     entities = fetch_pipeline_entities(token, pipeline_id)
     entities_by_id = build_entities_maps(entities)
     group_id_to_name, _, groups_by_name = fetch_groups_map(token, pipeline_id)
-    schemas = build_schemas_from_entities(entities, group_id_to_name)
+    schemas = build_schemas_from_entities(
+        entities, group_id_to_name,
+        resolve_reverse_name=conflict_detection.make_reverse_entity_name_resolver(token),
+    )
 
     # agents.json wins for a side it knows. For a side it does not know (unlisted
     # agentTag, no tag, config fetch failed) the type inferred from the entities

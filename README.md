@@ -1178,6 +1178,24 @@ The older shape of the key (`enabled`, `targetAgentId` as agent id or tag, `deep
 
 The round-trip check (`automator_roundtrip.py`) compares the configuration of the original and of the restored pipeline (state and ids aside).
 
+### Bidirectional Conflict Detection (2.3.4+)
+
+Export, single-pipeline import, and full-backup restore preserve entity-level `conflictDetection` on the target `entityType` (Gluesync 2.3.4.0 and later) under `customProperties.target.conflictDetection`. Default `mode: NONE` is omitted on both export and import so Core Hub versions older than 2.3.4 remain unchanged.
+
+```yaml
+customProperties:
+  target:
+    insertConflictStrategy: SKIP
+    conflictDetection:
+      mode: BEFORE_IMAGE
+      gluesyncOwnedColumns: [GS_SYNC_TS]   # optional
+      granularity: COLUMN                  # optional (default ROW)
+      columnGroups: [[ADDR, ZIP, CITY]]    # optional (COLUMN mode)
+      conflictRateThresholdPercent: 30     # optional (default 20)
+```
+
+Because Core Hub refuses to save an entity with active `conflictDetection` before its reverse pipeline exists, multi-pipeline backup restores run in **two phases**: Phase 1 creates all pipelines and entities with `conflictDetection` deferred, and Phase 2 applies `conflictDetection` via `PUT /pipelines/{pipelineId}/config/entities` once every pipeline exists (remapping explicit `reverseEntity` pipeline and entity IDs when present). If only one half of a pair is imported or Core Hub rejects the policy, a clear warning is recorded without aborting the rest of the restore.
+
 Parameters:
 
 - `--config`: Required. Path to the agent configuration file

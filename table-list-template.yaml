@@ -258,6 +258,11 @@ dbo:
         snapshotWriteMethod: "INSERT"
         customProperties:
           target:
+            # Core Hub 2.3.4+ bidirectional conflict detection (omit or mode: NONE for older versions)
+            # insertConflictStrategy: SKIP
+            # conflictDetection:
+            #   mode: BEFORE_IMAGE
+            #   gluesyncOwnedColumns: [GS_SYNC_TS]
             ttlValue: 20000000
             udf: # User defined functions
               - name: UPPERCASE_DRIVERS
